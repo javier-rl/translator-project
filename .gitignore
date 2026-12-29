@@ -1,0 +1,50 @@
+# Bytecode de Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Entornos de Python
+.venv/
+venv/
+env/
+ENV/
+
+# Claves y secretos: nunca suben al repo
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+
+# El sistema y los editores
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.log
+*.argosmodel
+*.part
+
+# Herramientas de análisis local
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Los modelos de traducción (60-270 MB cada uno) NO van al repo: se descargan con
+#   python translate.py --instalar
+# El primero que se busca es el espejo (javier-rl/translator-models); si no está, se va a Argos.
+# Así el clon es ligero. Lo que sí va es el índice, que son 30 KB.
+modelo/*/
+!modelo/indice.json
+
+# El zip distribuible tampoco va al repo
+*.zip
+
+# Los .txt que produce el programa
+*.txt
+!pruebas/*.txt
+
+# Salidas del análisis de archify
+out/

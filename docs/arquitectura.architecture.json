@@ -1,0 +1,182 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Translator Project: traducción de texto estructurado",
+    "subtitle": "Cómo funciona por dentro",
+    "locale": "es",
+    "output": "arquitectura.html",
+    "visual_preset": "classic",
+    "quality_profile": "showcase",
+    "feedback_links": false
+  },
+  "components": [
+    {
+      "id": "entrada",
+      "type": "external",
+      "label": "Entrada",
+      "sublabel": ".html · .txt · .md · .json · .xml",
+      "detail": "Archivos locales, una página HTML o contenido por la entrada estándar.",
+      "icon": "download",
+      "pos": [30, 40],
+      "size": [170, 64]
+    },
+    {
+      "id": "limpieza",
+      "type": "backend",
+      "label": "Adaptador de formato",
+      "sublabel": "extrae texto y conserva estructura",
+      "detail": "HTML se limpia; JSON conserva claves; XML conserva elementos y atributos; TXT y Markdown conservan líneas.",
+      "icon": "filter",
+      "pos": [240, 40],
+      "size": [190, 64]
+    },
+    {
+      "id": "bloques",
+      "type": "messagebus",
+      "label": "Bloques",
+      "sublabel": "valores · nodos · párrafos · líneas",
+      "detail": "Cada fragmento traducible se representa como bloque y conserva una referencia al documento.",
+      "icon": "queue",
+      "pos": [470, 40],
+      "size": [170, 64]
+    },
+    {
+      "id": "motor",
+      "type": "backend",
+      "label": "Motor",
+      "sublabel": "local · mymemory · google · libre",
+      "detail": "auto prioriza el motor local. Un motor remoto requiere elección en la terminal o autorización explícita sin terminal.",
+      "icon": "brain",
+      "pos": [680, 40],
+      "size": [190, 64]
+    },
+    {
+      "id": "salida",
+      "type": "frontend",
+      "label": "Salida",
+      "sublabel": "formato original o .txt",
+      "detail": "Reconstruye el formato de entrada o aplana el contenido a texto plano.",
+      "icon": "doc",
+      "pos": [910, 40],
+      "size": [170, 64]
+    },
+    {
+      "id": "venv",
+      "type": "cloud",
+      "label": "Entorno propio",
+      "sublabel": "motor-venv · PEP 668",
+      "detail": "Las tres librerías del motor local viven en su propio Python: el del sistema no deja instalar nada.",
+      "icon": "server",
+      "pos": [120, 478],
+      "size": [190, 64]
+    },
+    {
+      "id": "reexec",
+      "type": "backend",
+      "label": "Re-ejecutado",
+      "sublabel": "os.execv",
+      "detail": "Si este Python no ve las librerías, el programa se vuelve a ejecutar dentro del entorno del motor.",
+      "icon": "sync",
+      "pos": [350, 478],
+      "size": [180, 64]
+    },
+    {
+      "id": "worker",
+      "type": "backend",
+      "label": "Trabajador",
+      "sublabel": "motor_local.py · JSON",
+      "detail": "Si el programa se usa como módulo, el motor va en otro proceso y se habla con él por la entrada estándar.",
+      "icon": "tool",
+      "pos": [570, 478],
+      "size": [190, 64]
+    },
+    {
+      "id": "modelo",
+      "type": "database",
+      "label": "Modelo",
+      "sublabel": "modelo/<desde>_<hasta>/",
+      "detail": "Los modelos se descargan al instalarlos y se excluyen del repositorio de código por tamaño y licencia.",
+      "icon": "bucket",
+      "pos": [800, 478],
+      "size": [190, 64]
+    },
+    {
+      "id": "aviso",
+      "type": "security",
+      "label": "Aviso y pregunta",
+      "sublabel": "consentimiento remoto",
+      "detail": "Si el motor local no está, explica qué falta. Sin terminal no envía texto a Internet sin --permitir-motores-remotos o una selección explícita.",
+      "icon": "bell",
+      "pos": [240, 180],
+      "size": [220, 64]
+    },
+    {
+      "id": "dispositivo",
+      "type": "backend",
+      "label": "CPU o GPU",
+      "sublabel": "según el tamaño del trabajo",
+      "detail": "El MPS tarda más en arrancar pero gana en los trabajos largos. Si falla, se cae a la CPU.",
+      "icon": "active",
+      "pos": [570, 638],
+      "size": [220, 64]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Programa principal",
+      "wraps": ["entrada", "limpieza", "bloques", "motor", "salida", "aviso"]
+    },
+    {
+      "kind": "region",
+      "label": "Motor local (offline, sin cupos)",
+      "wraps": ["venv", "reexec", "worker", "modelo", "dispositivo"]
+    }
+  ],
+  "connections": [
+    { "from": "entrada", "to": "limpieza", "label": "HTML" },
+    { "from": "limpieza", "to": "bloques", "label": "texto limpio" },
+    { "from": "bloques", "to": "motor", "label": "todos en un lote" },
+    { "from": "motor", "to": "salida", "label": "traducido" },
+    { "from": "motor", "to": "venv", "variant": "dashed", "label": "librerías" },
+    { "from": "venv", "to": "reexec" },
+    { "from": "reexec", "to": "worker" },
+    { "from": "worker", "to": "modelo", "variant": "dashed", "label": "carga" },
+    { "from": "motor", "to": "aviso", "variant": "dashed", "label": "si falta" },
+    { "from": "aviso", "to": "motor", "variant": "dashed", "label": "elige" },
+    { "from": "worker", "to": "dispositivo", "variant": "dashed" }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "El flujo",
+      "items": [
+        "HTML, TXT, Markdown, JSON y XML comparten el mismo flujo de bloques traducibles.",
+        "JSON mantiene claves, listas y tipos; XML mantiene elementos y atributos.",
+        "Los bloques se traducen en lote y regresan al documento mediante referencias estables.",
+        "HTML se exporta como TXT; los demás formatos conservan su contenedor por defecto."
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "El motor local",
+      "items": [
+        "CTranslate2 con un modelo de Argos: sin internet, sin cupos y sin que el texto salga de casa.",
+        "Las librerías viven en su propio Python, porque el del sistema no deja instalar nada.",
+        "Si el Python de quien llama no las ve, el motor trabaja en otro proceso y se le pasa el texto.",
+        "Elige entre CPU y procesador gráfico según el tamaño del trabajo."
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Las reglas",
+      "items": [
+        "Nada se pierde: si un párrafo no se puede traducir, se queda en inglés y se avisa.",
+        "En tareas no interactivas no se envía texto a un motor remoto sin autorización.",
+        "Todo es gratis: sin cuentas, sin tarjetas y sin modelos de pago.",
+        "El paquete es autónomo: no depende de ningún otro proyecto."
+      ]
+    }
+  ]
+}

@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Análisis técnico de la arquitectura, límites y evolución de Translator Project.">
+  <title>Análisis de arquitectura | Translator Project</title>
+  <style>
+    :root{color-scheme:dark;--bg:#101820;--panel:#182632;--text:#e8f0f4;--muted:#a7bac5;--line:#304453;--accent:#67d5c0;--warn:#ffd27a}
+    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.65 system-ui,-apple-system,"Segoe UI",sans-serif}
+    main{max-width:1040px;margin:auto;padding:48px 24px 80px}h1,h2,h3{line-height:1.2}h1{font-size:clamp(2.2rem,5vw,4rem);margin:.2em 0}h2{margin-top:2.4em;border-bottom:1px solid var(--line);padding-bottom:.45em}h3{margin-bottom:.4em}
+    .intro{font-size:1.2rem;color:var(--muted);max-width:760px}.eyebrow{color:var(--accent);font-weight:700;letter-spacing:.12em;text-transform:uppercase;font-size:.8rem}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;margin:24px 0}.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px}.card p{margin:.4em 0;color:var(--muted)}
+    table{width:100%;border-collapse:collapse;margin:18px 0}th,td{text-align:left;vertical-align:top;border-bottom:1px solid var(--line);padding:12px}th{color:var(--accent)}code{color:#a8e8dc;background:#20343e;padding:.12em .35em;border-radius:4px}.note{border-left:3px solid var(--warn);padding:12px 16px;background:#29271f;color:#e9dec2}.flow{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:20px 0}.flow span{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 14px}.flow b{color:var(--accent)}footer{margin-top:48px;color:var(--muted);font-size:.9rem}
+  </style>
+</head>
+<body>
+<main>
+  <p class="eyebrow">Documento técnico</p>
+  <h1>Análisis de arquitectura</h1>
+  <p class="intro">Translator Project es una herramienta de línea de comandos que extrae texto, lo traduce con un motor seleccionable y conserva el formato cuando el adaptador puede reconstruirlo con seguridad.</p>
+
+  <section aria-labelledby="dictamen"><h2 id="dictamen">Dictamen</h2>
+    <p>La base es adecuada para evolucionar como herramienta local y componible. El motor de traducción está separado del flujo de instalación y de la interfaz CLI; la traducción por bloques permite compartir motores entre formatos. La principal decisión arquitectónica es mantener una capa intermedia pequeña y estable, con adaptadores de lectura y escritura por formato.</p>
+    <div class="grid">
+      <article class="card"><h3>Estado</h3><p>CLI funcional, varios motores, instalación opcional del motor local y formatos de texto.</p></article>
+      <article class="card"><h3>Fortaleza</h3><p>La política de privacidad distingue procesamiento local de envío a servicios remotos.</p></article>
+      <article class="card"><h3>Prioridad</h3><p>Formalizar contratos de adaptadores y reforzar preservación, errores y ejecución por lotes.</p></article>
+    </div>
+  </section>
+
+  <section aria-labelledby="flujo"><h2 id="flujo">Flujo de procesamiento</h2>
+    <div class="flow" aria-label="Flujo de datos"><span>Entrada y validación</span><b>→</b><span>Adaptador de formato</span><b>→</b><span>Bloques traducibles</span><b>→</b><span>Motor local o remoto</span><b>→</b><span>Reconstrucción y escritura atómica</span></div>
+    <p>El adaptador identifica los fragmentos traducibles y conserva referencias al documento original. El motor recibe solo texto; no necesita conocer JSON, XML, HTML ni las reglas de presentación. Al terminar, el adaptador recompone el documento y la salida se reemplaza de forma atómica.</p>
+  </section>
+
+  <section aria-labelledby="componentes"><h2 id="componentes">Responsabilidades y límites</h2>
+    <table><thead><tr><th>Componente</th><th>Responsabilidad</th><th>Límite que debe respetar</th></tr></thead><tbody>
+      <tr><td>CLI</td><td>Argumentos, lote, selección del motor y rutas.</td><td>No decidir qué valores de un formato son texto de usuario.</td></tr>
+      <tr><td>Adaptadores</td><td>Validar, extraer unidades traducibles y reconstruir.</td><td>No alterar claves, atributos estructurales ni contenido protegido.</td></tr>
+      <tr><td>Motor</td><td>Traducir bloques en lotes y devolver resultados alineados.</td><td>No conocer rutas ni serialización de documentos.</td></tr>
+      <tr><td>Modelos</td><td>Datos descargables con fuente, licencia e integridad verificables.</td><td>No incluir binarios grandes en el repositorio de código.</td></tr>
+      <tr><td>Salida</td><td>Escritura atómica y resumen por archivo.</td><td>No sobrescribir el original por defecto.</td></tr>
+    </tbody></table>
+  </section>
+
+  <section aria-labelledby="formatos"><h2 id="formatos">Formatos y preservación</h2>
+    <table><thead><tr><th>Formato</th><th>Comportamiento</th><th>Riesgo conocido</th></tr></thead><tbody>
+      <tr><td>HTML</td><td>Extrae contenido principal y produce TXT.</td><td>La limpieza heurística puede omitir contenido legítimo de páginas atípicas.</td></tr>
+      <tr><td>TXT / Markdown</td><td>Conserva líneas; omite bloques cercados de código en Markdown.</td><td>Enlaces, código en línea y front matter requieren protección más completa.</td></tr>
+      <tr><td>JSON</td><td>Traduce valores de texto; mantiene claves, listas y tipos.</td><td>Se normaliza la sangría al serializar; claves duplicadas no son representables por el parser estándar.</td></tr>
+      <tr><td>XML</td><td>Traduce nodos de texto y colas; conserva nombres y atributos.</td><td>La serialización puede cambiar prefijos de namespace y espacios de presentación.</td></tr>
+      <tr><td>DOCX / EPUB / PDF / SRT / VTT</td><td>Reservados para adaptadores dedicados.</td><td>Estilos, sincronización, orden y metadatos requieren validación por formato.</td></tr>
+    </tbody></table>
+  </section>
+
+  <section aria-labelledby="privacidad"><h2 id="privacidad">Privacidad y seguridad</h2>
+    <ul>
+      <li>El modo local mantiene el texto en el equipo una vez instalados el entorno y el modelo.</li>
+      <li>Los motores remotos deben requerir elección consciente; en procesos sin terminal se necesita una opción explícita.</li>
+      <li>La descarga de modelos valida tamaño, estructura, metadatos y hash cuando la fuente lo publica.</li>
+      <li>Los archivos de entrada se leen como datos, nunca como instrucciones de ejecución; los formatos futuros deben conservar esta frontera.</li>
+      <li>El repositorio de código debe contener solo fuentes, documentación pública y ejemplos sintéticos sin datos personales.</li>
+    </ul>
+  </section>
+
+  <section aria-labelledby="riesgos"><h2 id="riesgos">Riesgos técnicos y acciones</h2>
+    <table><thead><tr><th>Riesgo</th><th>Impacto</th><th>Acción recomendada</th></tr></thead><tbody>
+      <tr><td>Contrato implícito entre extracción y reconstrucción.</td><td>Un formato nuevo puede desalinear texto o perder estructura.</td><td>Definir una interfaz de adaptador con unidades estables, metadatos y reconstrucción validada.</td></tr>
+      <tr><td>Markdown y XML tienen sintaxis sensible.</td><td>Una traducción puede dañar enlaces, namespaces o bloques.</td><td>Proteger tokens estructurales y comprobar que la salida vuelve a parsear.</td></tr>
+      <tr><td>Falta de informes por bloque y recuperación.</td><td>Los lotes grandes son difíciles de reanudar y auditar.</td><td>Añadir manifiesto de trabajo, estados por archivo y reintentos idempotentes.</td></tr>
+      <tr><td>Disponibilidad y cambios de servicios externos.</td><td>Una API pública puede limitar o cambiar comportamiento.</td><td>Mostrar motor utilizado, fallos parciales y límites antes de procesar lotes grandes.</td></tr>
+      <tr><td>Modelos separados del código.</td><td>El catálogo puede apuntar a activos incompletos o con licencia insuficiente.</td><td>Publicar índice verificable y atribución por modelo, y revisar cada activo antes de redistribuirlo.</td></tr>
+    </tbody></table>
+  </section>
+
+  <section aria-labelledby="segmentos"><h2 id="segmentos">Texto segmentado</h2>
+    <p>Para subtítulos y transcripciones conviene definir un JSON versionado con identificador estable por segmento, texto original, hablante, tiempos, idioma y notas de producción. La traducción devolvería el mismo conjunto de identificadores y metadatos, cambiando solo los campos lingüísticos. Así se conserva la sincronización y se mantiene el control sobre audio y voz en las herramientas de producción elegidas.</p>
+  </section>
+
+  <section aria-labelledby="ruta"><h2 id="ruta">Orden de evolución sugerido</h2>
+    <ol>
+      <li>Consolidar adaptadores de TXT, Markdown, JSON y XML; validar errores y preservación de estructura.</li>
+      <li>Añadir detección de idioma, glosarios y registro estructurado de resultados parciales.</li>
+      <li>Incorporar SRT/VTT y un contrato JSON de segmentos con conservación de tiempos y hablantes.</li>
+      <li>Agregar DOCX y EPUB; evaluar PDF con señalización clara de OCR y orden incierto.</li>
+      <li>Construir una interfaz gráfica solo después de estabilizar CLI y API de Python.</li>
+    </ol>
+  </section>
+
+  <p class="note"><strong>Criterio de publicación:</strong> documentar capacidades, dependencias, límites y licencias con precisión; incluir ejemplos sintéticos; mantener fuera del repositorio rutas locales, credenciales, documentos reales y modelos cuya redistribución no esté autorizada.</p>
+  <footer>Translator Project · Documento vivo de arquitectura</footer>
+</main>
+</body>
+</html>
