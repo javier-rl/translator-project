@@ -291,8 +291,12 @@ def prueba_catalogo_instalador() -> None:
                 patch.object(instalador, "_prepara_ca", return_value=(True, "CA de prueba")), \
                 patch.object(instalador, "_sondea_https", return_value=(True, "HTTP 200")):
             correctos, errores = instalador.revisar_requisitos(destino, "translator-preflight", [datos["models"][0]])
-        comprueba(not errores and any("Fuente HTTPS" in nota for nota in correctos) and not destino.exists(),
-                  "el preflight verifica requisitos y fuentes sin crear la instalación")
+        if (3, 11) <= sys.version_info[:2] <= (3, 13):
+            comprueba(not errores and any("Fuente HTTPS" in nota for nota in correctos) and not destino.exists(),
+                      "el preflight verifica requisitos y fuentes sin crear la instalación")
+        else:
+            comprueba(any("Python 3.11–3.13" in error for error in errores) and not destino.exists(),
+                      "el preflight rechaza instalar el motor en un Python no soportado sin crear archivos")
 
         with patch.object(instalador, "_directorio_launcher", return_value=launcher_dir), \
                 patch.object(instalador, "_perfil_shell", return_value=base / ".profile"), \

@@ -13,17 +13,11 @@ jobs:
   # La limpieza del HTML no necesita nada instalado: se prueba en todas partes y en todas las versiones.
   texto:
     name: Limpieza del HTML (Python ${{ matrix.python }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-14]
         python: ["3.9", "3.10", "3.11", "3.12", "3.13"]
-        exclude:
-          - os: macos-14
-            python: "3.9"
-          - os: macos-14
-            python: "3.10"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -63,3 +57,20 @@ jobs:
           if grep -qi "bakers" resultado.txt; then echo "no se tradujo"; exit 1; fi
       - name: Comprobar los dos modelos base con inferencia real
         run: python pruebas/modelos_reales.py
+
+  # Los runners macOS no siempre están disponibles; este job se puede solicitar manualmente.
+  macos:
+    name: macOS (Python 3.11)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - run: python translate.py --instalar --desde en --idioma es-MX
+      - run: python translate.py --instalar --desde es --idioma en
+      - run: python pruebas/probar.py
+      - run: python pruebas/modelos_reales.py
