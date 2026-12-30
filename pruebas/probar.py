@@ -236,8 +236,8 @@ def prueba_catalogo_instalador() -> None:
     predeterminados = {(m["from"], m["to"]) for m in disponibles if m.get("default", False)}
     es_en = next(m for m in disponibles if m["from"] == "es" and m["to"] == "en")
     comprueba(len(disponibles) == 8 and predeterminados == {("en", "es"), ("es", "en")}
-              and bool(es_en.get("risk_note")),
-              "es→en permanece seleccionable y predeterminado, con aviso de calidad")
+              and not es_en.get("risk_note"),
+              "es→en permanece seleccionable y predeterminado sin aviso obsoleto de calidad")
     comprueba(len(datos["license_unconfirmed"]) == 10, "el catálogo separa los diez modelos sin licencia declarada")
     comprueba(instalador.VERSIONES_MOTOR == T.VERSIONES_MOTOR,
               "el preflight valida las mismas versiones fijadas del motor que el instalador")
@@ -252,9 +252,9 @@ def prueba_catalogo_instalador() -> None:
     comprueba(pares_seleccionados == {("en", "es"), ("es", "en")},
               "inglés→español y español→inglés quedan preseleccionados como pares base")
     comprueba("ESTADO" in salida_ui.getvalue() and "Seleccionados (2 ·" in salida_ui.getvalue()
-              and "MODELO CON AVISO: español → inglés (es→en), v1.9" in salida_ui.getvalue()
+              and "MODELO CON AVISO" not in salida_ui.getvalue()
               and "LICENCIAS.md" in salida_ui.getvalue(),
-              "el selector muestra selección, tamaño, riesgo y detalle de licencias")
+              "el selector muestra selección, tamaño y licencias sin el aviso obsoleto")
 
     with tempfile.TemporaryDirectory(prefix="translator-risky-model-test-") as temporal:
         destino = Path(temporal) / "es_en"
@@ -280,9 +280,9 @@ def prueba_catalogo_instalador() -> None:
                 patch.object(T, "extraer_modelo_seguro", side_effect=ValueError("fallo estructural simulado")) as extraer, \
                 contextlib.redirect_stdout(salida):
             resultado = T.instalar(args)
-        comprueba(resultado != 0 and "aviso sobre es → en" in salida.getvalue()
+        comprueba(resultado != 0 and "aviso sobre es → en" not in salida.getvalue()
                   and "no pasó la validación del modelo" in salida.getvalue() and extraer.called,
-                  "la instalación respeta la decisión del usuario, advierte y reporta un fallo estructural real")
+                  "la instalación de es→en no emite avisos obsoletos pero reporta un fallo estructural real")
 
     with tempfile.TemporaryDirectory(prefix="translator-preflight-test-") as temporal:
         base = Path(temporal)
@@ -421,6 +421,122 @@ def prueba_catalogo_instalador() -> None:
             destino, {"managed_files": ["modelo/catalogo.json"]})
         comprueba(preservados > 0 and (fuera / "catalogo.json").is_file(),
                   "la desinstalación no sigue enlaces simbólicos fuera de la aplicación")
+
+
+def prueba_reinstalacion() -> None:
+    """Reproduce una desinstalación que conserva un modelo anterior y archivos no administrados."""
+    print("Reinstalación segura sobre restos de una instalación anterior")
+    import contextlib
+    import io
+    import tempfile
+    from unittest.mock import patch
+    import instalador as I
+
+    with tempfile.TemporaryDirectory(prefix="translator-reinstall-") as temporal:
+        base = Path(temporal)
+        destino = base / "utilities" / "translator"
+        binarios = base / ".local" / "bin"
+        binarios.mkdir(parents=True)
+        restos = {
+            ".github/workflows/legacy.yml": b"legacy",
+            ".gitignore": b"legacy",
+            "CONTINUIDAD_TECNICA.md": b"privado",
+            "docs/nota.txt": b"preservar",
+            "pruebas/nota.txt": b"preservar",
+            "modelo/en_es/sentencepiece.model": b"tokenizador",
+            "modelo/en_es/model/model.bin": b"pesos",
+            "modelo/en_es/metadata.json": b'{"from_code":"en","to_code":"es"}',
+        }
+        for nombre, contenido in restos.items():
+            archivo = destino / nombre
+            archivo.parent.mkdir(parents=True, exist_ok=True)
+            archivo.write_bytes(contenido)
+        modelos = [m for m in I.catalogo()["models"] if m.get("default")]
+
+        with patch.object(Path, "home", return_value=base), \
+                patch.object(I, "_motor_listo", return_value=True), \
+                patch.object(I, "_prepara_ca", return_value=(True, "CA de prueba")), \
+                patch.object(I, "_sondea_https", return_value=(True, "HTTP 200")):
+            correctos, errores = I.revisar_requisitos(destino, "translate", modelos)
+            if (3, 11) <= sys.version_info[:2] <= (3, 13):
+                comprueba(not errores and I._requiere_reutilizacion(destino)
+                          and not I._instalaciones_encontradas()
+                          and not (destino / ".translator-install.json").exists()
+                          and I._descarga_estimada(destino, modelos) == next(m["size_bytes"] for m in modelos if m["from"] == "es")
+                          and not any("Fuente HTTPS para en→es" in nota for nota in correctos)
+                          and any("Fuente HTTPS para es→en" in nota for nota in correctos),
+                          "el preflight permite reutilizar restos sin registrar ni descargar el modelo existente")
+            try:
+                I._copia_aplicacion(destino)
+            except ValueError:
+                bloqueado = True
+            else:
+                bloqueado = False
+            comprueba(bloqueado and not (destino / "translate.py").exists(),
+                      "la copia no reutiliza una carpeta con datos previos sin autorización")
+
+            for respuesta, esperado in (("", False), ("n", False), ("s", True)):
+                salida = io.StringIO()
+                with contextlib.redirect_stdout(salida), \
+                        patch.object(sys.stdin, "isatty", return_value=True), \
+                        patch.object(salida, "isatty", return_value=True), \
+                        patch.dict("os.environ", {"TERM": "dumb"}), \
+                        patch.object(I, "_elige_carpeta", return_value=destino), \
+                        patch.object(I, "_elige_comando", return_value="translate"), \
+                        patch.object(I, "_elige_modelos", return_value=modelos), \
+                        patch.object(I, "revisar_requisitos", return_value=([], [])), \
+                        patch.object(I, "_sesion_visual", side_effect=lambda _: contextlib.nullcontext()), \
+                        patch.object(I, "_instala_configuracion", return_value=0) as instalar, \
+                        patch("builtins.input", return_value=respuesta):
+                    codigo = I.ejecutar()
+                comprueba(codigo == 0 and instalar.called == esperado
+                          and "REUTILIZAR CARPETA EXISTENTE" in salida.getvalue()
+                          and (not esperado or instalar.call_args.kwargs["permitir_reutilizar"]),
+                          f"modo texto: reutilización con respuesta {respuesta!r} respeta el consentimiento")
+
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    patch.object(I, "_agrega_path", return_value=False), \
+                    patch.object(I.subprocess, "run", return_value=__import__("types").SimpleNamespace(returncode=0)):
+                codigo = I._instala_configuracion(destino, "translate", modelos, permitir_reutilizar=True)
+            datos = I._valida_instalacion(destino)
+            comprueba(codigo == 0 and datos is not None
+                      and all((destino / nombre).read_bytes() == contenido for nombre, contenido in restos.items())
+                      and not set(restos).intersection(datos["managed_files"])
+                      and len(I._instalaciones_encontradas()) == 1,
+                      "reinstala y registra solo los archivos nuevos, preservando byte a byte los restos")
+            with patch.object(I, "_terminal_interactiva", return_value=True), \
+                    patch.dict("os.environ", {"TERM": "dumb", "TRADUCOR_CACHE": str(base / "cache")}), \
+                    patch("builtins.input", side_effect=["1", "s"]), contextlib.redirect_stdout(io.StringIO()):
+                codigo = I.desinstalar()
+            comprueba(codigo == 0 and I._requiere_reutilizacion(destino)
+                      and not I._instalaciones_encontradas()
+                      and all((destino / nombre).read_bytes() == contenido for nombre, contenido in restos.items()),
+                      "una desinstalación posterior conserva todos los restos y permite volver a instalar")
+
+            for nombre in ("translate.py", "modelo/catalogo.json", ".translator-install.json"):
+                conflicto = destino / nombre
+                conflicto.write_bytes(b"ajeno")
+                try:
+                    I._copia_aplicacion(destino, permitir_reutilizar=True)
+                except ValueError:
+                    bloqueado = True
+                else:
+                    bloqueado = False
+                comprueba(bloqueado and conflicto.read_bytes() == b"ajeno",
+                          f"ni el consentimiento permite sobrescribir {nombre} ajeno")
+                conflicto.unlink()
+            fuera = base / "fuera"
+            fuera.write_bytes(b"ajeno")
+            enlace = destino / "README.md"
+            enlace.symlink_to(fuera)
+            try:
+                I._copia_aplicacion(destino, permitir_reutilizar=True)
+            except ValueError:
+                bloqueado = True
+            else:
+                bloqueado = False
+            comprueba(bloqueado and enlace.is_symlink() and fuera.read_bytes() == b"ajeno",
+                      "la reutilización no sigue enlaces de archivos del programa")
 
 
 def prueba_certificados() -> None:
@@ -620,6 +736,7 @@ def prueba_tui_curses() -> None:
 
         def keypad(self, _valor): pass
         def bkgd(self, caracter, atributo): self.fondo = (caracter, atributo)
+        def clear(self): pass
         def erase(self): pass
         def refresh(self): pass
         def move(self, _fila, _columna): pass
@@ -713,8 +830,8 @@ def prueba_tui_curses() -> None:
     comprueba(accion == "instalar", "Enter en la revisión final inicia la instalación sin una pantalla 6 redundante")
 
     terminal_angosta = TerminalFalso()
-    terminal_angosta.getmaxyx = lambda: (12, 60)
-    terminal_angosta.teclas = iter([curses.KEY_DOWN, "\n"])
+    terminal_angosta.getmaxyx = lambda: (18, 60)
+    terminal_angosta.teclas = iter([curses.KEY_NPAGE, "\n"])
     with patch.object(curses, "curs_set", return_value=None), \
             patch.object(curses, "start_color", return_value=None), \
             patch.object(curses, "has_colors", return_value=False), \
@@ -723,9 +840,122 @@ def prueba_tui_curses() -> None:
         continua = instalador._pantalla_preinstalacion_curses(
             terminal_angosta, destino, comando, modelos,
             [f"Comprobación {indice}: correcta" for indice in range(1, 9)], [])
-    comprueba(continua == "instalar" and any("Mostrando" in linea for linea in terminal_angosta.texto)
+    comprueba(continua == "instalar" and any("Detalles" in linea for linea in terminal_angosta.texto)
               and terminal_angosta.fondo is None,
               "la TUI sin color permite revisar resúmenes largos en terminales pequeñas")
+
+
+    for teclas, esperado in ((["\n"], "instalar"),
+                              ([curses.KEY_DOWN, curses.KEY_DOWN, "\n"], "cancelar"),
+                              ([curses.KEY_DOWN, "\n"], "volver"), (["\x1b"], "volver")):
+        pantalla = TerminalFalso()
+        pantalla.teclas = iter(teclas)
+        with patch.object(curses, "curs_set"), patch.object(curses, "start_color"), \
+                patch.object(curses, "has_colors", return_value=False):
+            accion = instalador._pantalla_preinstalacion_curses(
+                pantalla, destino, comando, modelos, ["Permisos correctos"], [], reutilizar=True)
+        comprueba(accion == esperado and any("REUTILIZAR CARPETA EXISTENTE" in linea for linea in pantalla.texto)
+                  and any("❯ Reutilizar carpeta e instalar" in linea for linea in pantalla.texto)
+                  and any("Volver al resumen" in linea for linea in pantalla.texto)
+                  and any("Cancelar instalación" in linea for linea in pantalla.texto),
+                  f"reutilización TUI: {teclas!r} da la acción {esperado}")
+
+    pantalla = TerminalFalso()
+    # 4 pasos de configuración, regreso desde validación, resumen y confirmación explícita.
+    pantalla.teclas = iter(["\n"] * 4 + ["\x1b", "\n", "\n"])
+    with patch.object(curses, "curs_set"), patch.object(curses, "start_color"), \
+            patch.object(curses, "has_colors", return_value=False), \
+            patch.object(instalador, "revisar_requisitos", return_value=(["Permisos correctos"], [])) as revisar, \
+            patch.object(instalador, "_requiere_reutilizacion", return_value=True), \
+            patch.object(instalador, "_ruta_escribible", return_value=False):
+        configuracion, codigo, reutilizar, agregar_path = instalador._flujo_curses(pantalla, instalador.catalogo())
+    comprueba(codigo == 0 and reutilizar and revisar.call_count == 2
+              and [(m["from"], m["to"]) for m in configuracion[2]] == [("en", "es"), ("es", "en")]
+              and not any("MODELO CON AVISO" in linea for linea in pantalla.texto),
+              "el flujo completo vuelve de validación sin perder los pares base ni mostrar advertencias obsoletas")
+
+
+    bloque = TerminalFalso()
+    bloque.teclas = iter(["\n"])
+    with patch.object(curses, "curs_set"), patch.object(curses, "start_color"), \
+            patch.object(curses, "has_colors", return_value=False):
+        accion = instalador._pantalla_preinstalacion_curses(
+            bloque, destino, comando, modelos, [], ["Colisión con un archivo ajeno"])
+    comprueba(accion == "volver" and not any("❯ Instalar" in linea for linea in bloque.texto),
+              "con requisitos pendientes el menú no ofrece instalar")
+
+    # Selector de desinstalación completo, sin ejecutar ningún borrado.
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory(prefix="translator-menu-") as temporal:
+        base = Path(temporal)
+        halladas = [(base / "uno", {"command": "traducir"}), (base / "dos", {"command": "translate"})]
+        for teclas, esperado, borrar in [
+            (["\n", curses.KEY_UP, "\n"], [halladas[0]], False),
+            ([curses.KEY_DOWN, curses.KEY_DOWN, "\n", "\n", curses.KEY_UP, "\n"], halladas, False),
+            ([curses.KEY_DOWN, curses.KEY_DOWN, "\n", curses.KEY_DOWN, "\n", curses.KEY_UP, "\n"], halladas, True),
+            (["\n", "\n"], None, False),
+            ([curses.KEY_UP, "\n"], None, False),
+            (["\n", "\x1b", curses.KEY_UP, "\n"], None, False),
+        ]:
+            terminal = TerminalFalso()
+            terminal.teclas = iter(teclas)
+            with patch.object(curses, "curs_set"), patch.object(curses, "start_color"), \
+                    patch.object(curses, "has_colors", return_value=False), \
+                    patch.object(instalador, "_candidatos_launcher", return_value=[]), \
+                    patch.object(instalador, "_cache_propio", return_value=True), \
+                    patch.object(instalador, "_lee_registro", return_value=[]), \
+                    patch.dict("os.environ", {"TRADUCOR_CACHE": str(base / "cache")}):
+                plan = instalador._seleccion_desinstalacion_curses(terminal, halladas)
+            comprueba((plan is None if esperado is None else
+                       plan is not None and plan[0] == esperado and plan[2] == borrar)
+                      and any("❯ " in linea for linea in terminal.texto),
+                      f"desinstalador vertical: {teclas!r} respeta elección y consentimiento")
+        terminal = TerminalFalso()
+        terminal.teclas = iter(["\n", "\n"])
+        with patch.object(curses, "curs_set"), patch.object(curses, "start_color"), \
+                patch.object(curses, "has_colors", return_value=False), \
+                patch.object(instalador, "_candidatos_launcher", return_value=[]), \
+                patch.object(instalador, "_cache_propio", return_value=False), \
+                patch.object(instalador, "_lee_registro", return_value=[]):
+            plan = instalador._seleccion_desinstalacion_curses(terminal, halladas[:1])
+        comprueba(plan is None and not any("Todas las instalaciones" in linea for linea in terminal.texto)
+                  and any("❯ No, cancelar" in linea for linea in terminal.texto),
+                  "una sola instalación no duplica Todas; confirmar por defecto cancela")
+        terminal = TerminalFalso()
+        terminal.teclas = iter(["\n"]*5 + [curses.KEY_UP, "\n"])
+        with patch.object(curses, "curs_set"), patch.object(curses, "start_color"), \
+                patch.object(curses, "has_colors", return_value=False), \
+                patch.object(instalador, "_directorio_launcher", return_value=base/"bin"), \
+                patch.object(instalador, "_perfil_shell", return_value=base/".profile"), \
+                patch.object(instalador, "_ruta_escribible", return_value=True), \
+                patch.object(instalador, "revisar_requisitos", return_value=([], [])), \
+                patch.object(instalador, "_requiere_reutilizacion", return_value=False):
+            config, codigo, reutilizar, agregar_path = instalador._flujo_curses(terminal, instalador.catalogo())
+        comprueba(codigo == 0 and agregar_path and any("❯ No, conservar" in linea for linea in terminal.texto)
+                  and any("❯ Sí, añadir al PATH" in linea for linea in terminal.texto),
+                  "el PATH se decide también con flechas, antes de modificar archivos")
+
+
+def prueba_salida_visual() -> None:
+    import contextlib
+    import io
+    import os
+    import instalador as I
+    from unittest.mock import patch
+    print("Salida visual ajustada al ancho")
+    ruta = "/Users/pruebas/" + "ruta-muy-larga/"*12 + "archivo"
+    url = "https://github.com/modelos/releases/download/" + "modelo-en_es.argosmodel"*8
+    for ancho in (40, 60, 100):
+        salida = io.StringIO()
+        with patch.object(I.shutil, "get_terminal_size", return_value=os.terminal_size((ancho, 24))), \
+                patch.object(I, "_FONDO_VISUAL", True), contextlib.redirect_stdout(I._SalidaAjustada(salida)):
+            print(ruta)
+            codigo = I._ejecuta_modelo([sys.executable, "-c", f"print({url!r})"], os.environ.copy())
+        lineas = salida.getvalue().splitlines()
+        comprueba(codigo == 0 and all(len(linea) <= ancho-2 for linea in lineas)
+                  and "".join(linea.strip() for linea in lineas) == ruta+url,
+                  f"rutas y salida del subproceso caben en {ancho} columnas sin perder caracteres")
 
 
 def prueba_traducir(bloques: list[T.Bloque]) -> None:
@@ -927,9 +1157,11 @@ if __name__ == "__main__":
     prueba_paquete_modelo()
     prueba_bpe_y_regresiones()
     prueba_catalogo_instalador()
+    prueba_reinstalacion()
     prueba_desinstalador()
     prueba_cli_inicial()
     prueba_tui_curses()
+    prueba_salida_visual()
     prueba_certificados()
     if not solo_texto:
         prueba_traducir(bloques)

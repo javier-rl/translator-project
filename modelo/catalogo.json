@@ -27,8 +27,7 @@
       "authors": "Helsinki-NLP (Opus-MT) and Argos Open Technologies, LLC",
       "source": "https://github.com/Helsinki-NLP/Opus-MT",
       "default": true,
-      "available": true,
-      "risk_note": "Esta versión tiene reportes de traducciones defectuosas. Puedes instalarla; comprueba la calidad de sus resultados antes de utilizarlos."
+      "available": true
     },
     {
       "from": "en",
