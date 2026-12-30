@@ -48,3 +48,6 @@ modelo/*/
 
 # Salidas del análisis de archify
 out/
+
+# Continuidad privada de trabajo y notas locales
+CONTINUIDAD_TECNICA.md

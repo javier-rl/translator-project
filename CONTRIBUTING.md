@@ -16,7 +16,7 @@ la biblioteca estándar de Python.
 ```bash
 git clone https://github.com/javier-rl/translator-project.git
 cd translator-project
-python translate.py --instalar      # instala las dependencias fijadas y descarga el modelo si hace falta
+python translate.py --instalar      # abre el asistente en una terminal; con --desde/--idioma instala un par directo
 python translate.py --estado        # comprueba que todo está en su sitio
 ```
 
@@ -42,7 +42,7 @@ está instalado, así que `--solo-texto` sirve para salir rápido.
 | los motores | las cuatro implementaciones y el motor local en profundidad |
 | la traducción | el paso a paso y lo que pasa cuando algo falla |
 | la salida | cómo se reensambla el `.txt` |
-| la instalación | `--instalar` |
+| el asistente de instalación | `instalador.py` |
 | el main | las órdenes y el recorrido |
 
 `ARQUITECTURA.md` explica el porqué de casi todo lo que hay en el código. Si cambias algo de fondo, actualiza ese

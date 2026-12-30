@@ -20,6 +20,8 @@ idiomas de la tabla, y con los motores de internet, entre muchos más.
   claves.py         de dónde sale cada clave (el `.env` de aquí)
   modelo/
     indice.json     catálogo y rutas de descarga de los modelos Argos
+    catalogo.json   modelos del espejo y estado de licencias
+    LICENCIAS.md    atribuciones y licencias de los modelos
   pruebas/
     pagina.html     una página de ejemplo
     probar.py       las pruebas
@@ -39,28 +41,78 @@ idiomas de la tabla, y con los motores de internet, entre muchos más.
 No hay nada que instalar para empezar a usarlo: el programa solo usa la biblioteca estándar de Python.
 
 ```bash
-git clone <url-del-repo> translate
-cd translate
+git clone https://github.com/javier-rl/translator-project.git
+cd translator-project
 ```
 
-Si quieres el **motor local** (el que traduce en tu ordenador, sin internet y sin límites), deja sus tres librerías
-listas. Una vez por máquina:
+Para dejar listo el **motor local** y el comando de terminal, ejecuta el asistente:
 
 ```bash
 python translate.py --instalar
 ```
 
-Eso deja `ctranslate2`, `sentencepiece` y `sacremoses` en **su propio entorno de Python**, en
-`~/.cache/traductor/motor-venv`. El Python de tu sistema no se toca: en macOS y Linux el de Homebrew es *externally
-managed* (PEP 668) y no deja instalar nada con `pip`. Cuando el motor está en su sitio, el programa se vuelve a
-ejecutar solo dentro de ese entorno.
+En una terminal interactiva te pregunta dónde copiar la aplicación y qué comando instalar (`translate` o `traducir`).
+De forma predeterminada propone `~/utilities/translator` y `translate`. Instala el lanzador en `~/.local/bin`; si esa
+carpeta no está en tu `PATH`, te pregunta si quieres añadir un bloque identificado al perfil del shell. No crea un alias.
+El asistente usa una interfaz de pantalla completa: las flechas mueven la selección, la barra espaciadora marca modelos
+y Enter avanza por ubicación, comando, modelos y resumen. El desinstalador comparte la presentación de pasos y paneles.
+No hay dependencias nuevas: usa `curses` de la biblioteca estándar cuando la terminal lo admite, con fondo oscuro,
+avisos largos ajustados al ancho y un resumen que respeta el alto disponible. La revisión previa y la confirmación
+final conservan esa misma interfaz. Al salir, curses restaura la terminal.
+Conserva un modo de texto legible para `TERM=dumb` o terminales incompatibles.
 
+Antes de copiar archivos o instalar dependencias, verifica plataforma y Python (3.9 o posterior), permisos y
+colisiones de rutas, espacio en disco, certificados HTTPS, acceso a las fuentes de los modelos seleccionados y, si
+hacen falta, acceso a PyPI. Si una comprobación falla, muestra la causa y se detiene antes de iniciar la instalación.
+El asistente requiere macOS o Linux, una terminal interactiva y Python 3.11–3.13 para instalar el motor local. Calcula
+el espacio con el tamaño de los paquetes, hasta 1 GiB descomprimido por modelo, 512 MiB para un entorno nuevo y el
+paquete temporal más grande.
+Al volver a ejecutar el asistente, actualiza los archivos propios de la aplicación y conserva modelos y archivos que
+hayas añadido a la carpeta instalada.
+Si falla un modelo, lo indica como instalación parcial y muestra el comando para reintentar solo ese par; no presenta
+el resultado como instalación completa.
+
+El selector ofrece los modelos del espejo con licencia identificada y deja seleccionados los dos pares base: inglés →
+español y español → inglés. La versión 1.9 de español → inglés lleva una advertencia por reportes públicos de
+resultados defectuosos. Tú decides si instalarla. El motor admite los paquetes Argos con SentencePiece o BPE;
+comprueba el archivo y ejecuta una inferencia de prueba antes de informar que el modelo está listo. También muestra, aparte, los diez pares
+de Argos que no declaran licencia; no se ofrecen ni se descargan desde este proyecto.
+
+Las tres librerías (`ctranslate2`, `sentencepiece` y `sacremoses`) quedan en un entorno separado de Python, normalmente
+`~/.cache/traductor/motor-venv`. El modelo de cada par queda dentro de `modelo/<origen>_<destino>/` en la carpeta
+instalada. En macOS y Linux, el Python general del sistema no se modifica. El asistente que configura el comando en
+el `PATH` está disponible actualmente en macOS y Linux; Windows aún requiere iniciar el script con Python.
+
+Si quieres instalar un solo par desde una tarea sin asistente, indícalo explícitamente:
+
+```bash
+python translate.py --instalar --desde en --idioma es-MX
+```
+
+Para quitar una instalación creada por el asistente, ejecuta:
+
+```bash
+translate --desinstalar
+```
+
+El desinstalador enumera las copias con marcador válido y lanzador administrado coincidente, o registradas por el instalador; puedes elegir un número,
+`a` para todas o `q` para cancelar. Después muestra qué aplicación, modelos y comandos quitará y pide confirmación
+escrita S/N. Conserva archivos añadidos por ti y cualquier lanzador o línea ajena del PATH. Si elegiste todas las
+copias, pregunta por separado si quieres quitar `motor-venv`, que contiene las dependencias del motor local. Esa opción
+solo aparece cuando no queda otra instalación administrada, y borra únicamente ese directorio dentro de la ruta
+configurada por `TRADUCOR_CACHE` (o `~/.cache/traductor`), y únicamente si posee un marcador de propiedad.
+Las instalaciones anteriores sin inventario de modelos o marcador de entorno conservan esos recursos por seguridad;
+se informa de ello. No se retiran archivos no inventariados, aunque estén dentro de la aplicación.
+
+BPE se implementa con la biblioteca estándar y utiliza Sacremoses para normalizar/tokenizar; no agrega paquetes de terceros.
+Los modelos BPE usan CPU en precisión completa para evitar los bucles detectados con cuantización int8. Si una inferencia
+se repite de forma anómala o se trunca, se conserva el bloque original y se informa del fallo.
 Las versiones de `ctranslate2`, `sentencepiece` y `sacremoses` quedan fijadas para que las instalaciones nuevas usen
-el mismo conjunto de dependencias directas. Los modelos no se incluyen en el repositorio de código: `--instalar`
-descarga el par solicitado desde el espejo o desde las fuentes de Argos.
+el mismo conjunto de dependencias directas. Los modelos no se incluyen en el repositorio de código: el asistente los
+descarga del espejo. Para una instalación directa de un solo par se usan `--instalar --desde` y `--idioma`.
 
-> Si el modelo no está en la carpeta (porque clonaste sin él, o porque quieres otro par de idiomas), `--instalar` también
-> lo descarga. Ver [Otros pares de idiomas](#otros-pares-de-idiomas).
+> Si el modelo no está en la carpeta, ejecuta `python translate.py --instalar` en una terminal interactiva para abrir
+> el selector. Las descargas se limitan a los pares con licencia identificada en el catálogo del proyecto.
 
 ### Los dos comandos
 
@@ -86,7 +138,7 @@ ejecutas el comando. Con `--salida` lo pones donde quieras.
 
 Con `--formato-salida txt` se puede aplanar cualquier entrada a texto plano. JSON se vuelve a serializar con sangría
 de dos espacios. XML se vuelve a serializar con `ElementTree`; conserva su árbol, pero puede normalizar espacios y
-prefijos de namespace. El original se conserva: las salidas estructuradas usan el sufijo `-traducido` antes de la
+prefijos de namespace. El original se conserva: las salidas TXT y estructuradas usan el sufijo `-traducido` antes de la
 extensión. Los archivos se escriben de forma atómica para no dejar una salida truncada.
 
 Ejemplos:
@@ -182,6 +234,14 @@ quedaron sin traducir.
 | `mymemory` | un servicio público de traducción | ninguna | 5 000 caracteres al día (50 000 con `--email`, también gratis) | sí |
 | `google` | la interfaz web no documentada de Google Translate | ninguna | puede cambiar o bloquearse sin aviso | sí |
 | `libre` | una instancia de LibreTranslate | ninguna | los de la instancia | sí |
+
+Para usar `--motor libre`, configura `--servidor` con la URL base de una instancia de LibreTranslate que tú elijas o
+administres. Translator Project es el cliente: no incluye, aloja ni administra un servidor LibreTranslate. Sin esa URL,
+el motor informa que falta `--servidor`; `translate --estado` también muestra ese requisito.
+
+```bash
+translate articulo.html --motor libre --servidor https://tu-instancia.example
+```
 
 `auto` (el de por defecto) prueba **local → mymemory → google → libre**. En una terminal, si falta el motor local,
 pregunta antes de usar uno remoto. En una tubería, cron u otro proceso sin terminal, no manda texto a Internet sin
@@ -327,7 +387,8 @@ python translate.py - --formato-entrada json # JSON por la entrada estándar
   --sin-limpiar       no quita menús, pies ni anuncios del HTML
   --forzar            escribe el .txt aunque ya exista
   --recursivo         con --carpeta, entra también en las subcarpetas
-  --instalar          deja el motor local listo (usa --desde y --idioma para el par)
+  --instalar          abre el asistente; con --desde/--idioma instala directamente ese par
+  --desinstalar       elimina una instalación administrada, con confirmación
   --estado            qué motores hay disponibles ahora
 ```
 
@@ -378,8 +439,9 @@ El plan de formatos y mejoras está en [ROADMAP.md](ROADMAP.md).
 
 | Qué | Dónde |
 |---|---|
-| los modelos locales | `modelo/<desde>_<hasta>/`, en la carpeta de la aplicación |
+| los modelos locales | `modelo/<desde>_<hasta>/`, en la carpeta de la instalación |
 | el entorno de Python del motor local | `~/.cache/traductor/motor-venv` (o `TRADUCOR_CACHE=...`) |
+| el comando de terminal | `~/.local/bin/translate` o `~/.local/bin/traducir`; el asistente ofrece agregar esa carpeta al PATH |
 | tus claves | el entorno, o un `.env` junto al programa |
 
 ---
@@ -434,3 +496,6 @@ MIT. Ver [LICENSE](LICENSE).
 Los modelos de traducción se descargan aparte y conservan sus licencias y atribuciones individuales. Consulta las
 [notas de la release del espejo](https://github.com/javier-rl/translator-models/releases/tag/models-2026-12) antes de
 redistribuirlos. El código del proyecto está bajo MIT.
+
+La CI de publicación ejecuta las pruebas de texto en Python 3.9–3.13 (Ubuntu 24.04) y verifica ambos pares base
+con inferencias reales en Python 3.11–3.13. El job macOS se puede iniciar manualmente desde Actions.
