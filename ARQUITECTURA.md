@@ -212,9 +212,9 @@ se puede copiar a otro equipo tal cual. El programa busca el modelo en este orde
 carpeta para poder saber qué hay disponible **sin internet**; `--instalar` lo refresca cuando hay red.
 
 El asistente usa además `modelo/catalogo.json`, que limita sus opciones a los ocho paquetes publicados en el espejo
-con licencia identificada. Preselecciona los dos pares base `en→es` y `es→en`; en es→en muestra una advertencia de
-calidad y deja que la persona decida. El instalador conserva la validación estructural y reporta si el paquete no se
-puede cargar. También muestra aparte los diez pares sin licencia declarada; esos diez se bloquean en la instalación
+con licencia identificada. Preselecciona los dos pares base `en→es` y `es→en` y deja que la persona decida.
+El paquete `es→en` 1.9 usa BPE, un tokenizador admitido por el motor. El instalador conserva la validación
+estructural y reporta si el paquete no se puede cargar. También muestra aparte los diez pares sin licencia declarada; esos diez se bloquean en la instalación
 directa. Los créditos y condiciones están en
 [`modelo/LICENCIAS.md`](modelo/LICENCIAS.md).
 

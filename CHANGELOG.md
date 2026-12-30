@@ -17,8 +17,13 @@ Todas las versiones relevantes del traductor. El formato sigue
 - Preflight del instalador antes de modificar el sistema: versión y plataforma, destinos y colisiones, permisos,
   espacio de instalación/caché/temporal, certificados y acceso HTTPS a fuentes de modelos y PyPI cuando se necesita.
 - Reejecución del asistente actualiza los archivos gestionados de la aplicación y conserva modelos y archivos añadidos.
-- El par base español → inglés vuelve a estar seleccionable y preseleccionado con una advertencia sobre la versión
-  1.9; la decisión de intentarlo queda en manos de la persona y el instalador mantiene su validación estructural.
+- Ambos pares base están seleccionables y preseleccionados. Español → inglés 1.9 usa BPE, ya admitido por el
+  motor; se elimina su aviso específico, se mantiene la validación estructural y la prueba de inferencia.
+- Menús verticales con cursor visible y Enter en ambos asistentes, incluidas las decisiones de reutilización,
+  PATH y desinstalación. Salidas del instalador y desinstalador ajustadas al ancho (también las de los subprocesos).
+  Alternativa numerada y confirmación S/N en modo texto.
+- Reinstalación segura sobre una carpeta con restos no administrados: consentimiento explícito, sin colisiones ni
+  apropiación de archivos preexistentes. La TUI conserva una sola sesión durante los cinco pasos.
 - Catálogo público de modelos con versión, tamaño, huella y licencia. Los diez pares sin licencia declarada se muestran
   separados y se bloquean en la instalación directa. Se incluye el documento de atribuciones de modelos.
 - Adaptadores iniciales para TXT, Markdown, JSON y XML, además del flujo HTML existente. JSON mantiene claves y tipos;

@@ -57,7 +57,7 @@ Los modelos de tokenización que van dentro de cada modelo son de
 
 ### es → en (versión 1.9)
 
-**Disponible a elección del usuario, con advertencia.** Existen reportes públicos de resultados defectuosos para esta versión. Argos admite tokenizadores BPE además de SentencePiece; el motor admite ambos sin cambiar el artefacto. El asistente lo incluye como uno de los pares base y advierte del riesgo; el usuario decide si lo intenta instalar. El instalador aún verifica la estructura descargada y reporta un error si no puede cargar el paquete.
+**Disponible a elección del usuario.** Este paquete utiliza BPE en lugar de SentencePiece. El motor admite ambos tokenizadores sin cambiar el artefacto; las pruebas de inferencia real en CI confirmaron que ambos pares base traducen. El instalador verifica la estructura descargada y ejecuta una inferencia de prueba antes de dar el modelo por listo.
 
 - **Licencia**: CC-BY-4.0
 - **Título**: Modelo de traducción de Opus-MT (adaptado para Argos Translate)

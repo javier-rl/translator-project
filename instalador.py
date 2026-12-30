@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import ast
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout, redirect_stderr
 import json
 import os
 import re
@@ -75,6 +75,11 @@ def _modelo_instalado(destino: Path, modelo: dict) -> bool:
     ruta = destino / "modelo" / f"{modelo['from']}_{modelo['to']}"
     from translate import modelo_completo
     return modelo_completo(ruta, modelo["from"], modelo["to"])
+
+
+def _descarga_estimada(destino: Path, modelos: list[dict]) -> int:
+    """No cuenta los modelos ya presentes en la carpeta seleccionada."""
+    return sum(m["size_bytes"] for m in modelos if not _modelo_instalado(destino, m))
 
 
 def _motor_listo(cache: Path) -> bool:
@@ -174,7 +179,7 @@ def revisar_requisitos(destino: Path, comando: str, modelos: list[dict]) -> tupl
         correctos.append(f"Plataforma {sys.platform}; Python {sys.version.split()[0]} ({sys.executable})")
 
     try:
-        _verifica_destino(destino)
+        _verifica_destino(destino, permitir_reutilizar=True)
         if destino.exists() and _valida_instalacion(destino):
             correctos.append(f"La carpeta ya contiene una instalación administrada: {destino}")
     except (OSError, ValueError) as error:
@@ -211,6 +216,11 @@ def revisar_requisitos(destino: Path, comando: str, modelos: list[dict]) -> tupl
         correctos.append("Espacio disponible para el entorno aislado del motor local")
 
     pendientes = [m for m in modelos if not _modelo_instalado(destino, m)]
+    for modelo in modelos:
+        ruta_modelo = destino / "modelo" / f"{modelo['from']}_{modelo['to']}"
+        if ruta_modelo.is_symlink() or (modelo in pendientes and ruta_modelo.exists()):
+            errores.append(f"El destino del modelo {modelo['from']}→{modelo['to']} contiene datos "
+                           f"que no se pueden reemplazar de forma segura: {ruta_modelo}")
     total_descarga = sum(m["size_bytes"] for m in pendientes)
     destino_existente = destino if destino.is_dir() else _ancestro_existente(destino)
     libre_destino = shutil.disk_usage(destino_existente).free
@@ -268,7 +278,7 @@ def revisar_requisitos(destino: Path, comando: str, modelos: list[dict]) -> tupl
 
 def _elige_carpeta() -> Path:
     sugerida = Path.home() / "utilities" / "translator"
-    _panel("DESTINO", [f"Sugerido: {sugerida}", "Usa una carpeta nueva o una instalación administrada."])
+    _panel("DESTINO", [f"Sugerido: {sugerida}", "Usa una carpeta nueva, una instalación administrada o una carpeta reutilizable sin colisiones."])
     respuesta = input("  Ruta [Enter = sugerida]: ").strip()
     ruta = Path(respuesta).expanduser() if respuesta else sugerida
     return ruta.absolute()
@@ -325,7 +335,8 @@ def _elige_modelos(datos: dict) -> list[dict]:
         if no_licencia:
             print(f"\n  {len(no_licencia)} pares adicionales no declaran licencia; no se ofrecen para descarga.")
             print("  Consulta modelo/LICENCIAS.md para ver el detalle.")
-        print("\n  [Enter] continuar    [q] cancelar")
+        print("\n  [Enter] Continuar")
+        print("  Escribe cancelar para salir")
         orden = input("  Selección: ").strip().lower()
         if not orden:
             if seleccionados:
@@ -360,31 +371,87 @@ def _terminal_interactiva() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
+def _lineas_salida(texto: str, columnas: int) -> list[str]:
+    """Ajusta incluso rutas/URLs largas, con margen en ambos lados sin perder texto."""
+    ancho = max(1, min(columnas - 4, 86))
+    # La salida del proceso se trata como texto, no como órdenes para la terminal.
+    texto = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", texto).expandtabs(4)
+    return ["  " + linea for linea in (textwrap.wrap(texto, width=ancho,
+            break_long_words=True, break_on_hyphens=False, replace_whitespace=False) or [""])]
+
+
+class _SalidaAjustada:
+    def __init__(self, destino):
+        self.destino = destino
+        self.pendiente = ""
+
+    def __getattr__(self, nombre):
+        return getattr(self.destino, nombre)
+
+    def _linea(self, texto, fin="\n"):
+        try:
+            columnas = os.get_terminal_size(self.destino.fileno()).columns
+        except (OSError, ValueError):
+            columnas = shutil.get_terminal_size((80, 24)).columns
+        self.destino.write("\n".join(_lineas_salida(texto, columnas)) + fin)
+
+    def write(self, texto):
+        self.pendiente += texto.replace("\r\n", "\n").replace("\r", "\n")
+        while "\n" in self.pendiente:
+            linea, self.pendiente = self.pendiente.split("\n", 1)
+            self._linea(linea)
+        self.destino.flush()
+        return len(texto)
+
+    def flush(self):
+        if self.pendiente:
+            self._linea(self.pendiente, "")
+            self.pendiente = ""
+        self.destino.flush()
+
+
 @contextmanager
 def _sesion_visual(titulo: str):
-    """Pantalla oscura temporal para operaciones con salida de procesos o preguntas S/N.
-
-    No altera configuración de terminal. El historial y los colores previos se restauran al salir.
-    """
+    """Salida de operaciones con fondo oscuro y ajuste de línea, también para subprocesos."""
     global _FONDO_VISUAL
     visual = sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
-    if visual:
-        _FONDO_VISUAL = True
-        print("\033[?1049h\033[40;37m\033[2J\033[H", end="", flush=True)
-        _titulo(titulo)
-    try:
+    if not visual:
         yield
-        if visual:
-            input("\nEnter para cerrar el asistente…")
+        return
+    _FONDO_VISUAL = True
+    print("\033[?1049h\033[40;37m\033[2J\033[H", end="", flush=True)
+    try:
+        _titulo(titulo)
+        salida = _SalidaAjustada(sys.stdout)
+        errores = _SalidaAjustada(sys.stderr)
+        with redirect_stdout(salida), redirect_stderr(errores):
+            try:
+                yield
+            finally:
+                salida.flush()
+                errores.flush()
+        input("\n  Enter para cerrar el asistente…")
     finally:
-        if visual:
-            _FONDO_VISUAL = False
-            print("\033[0m\033[?1049l", end="", flush=True)
+        _FONDO_VISUAL = False
+        print("\033[0m\033[?1049l", end="", flush=True)
+
+
+def _ejecuta_modelo(cmd: list[str], env: dict) -> int:
+    if not _FONDO_VISUAL:
+        return subprocess.run(cmd, env=env).returncode
+    # No delegar el ajuste de líneas al terminal: la salida del hijo puede exceder el ancho.
+    with subprocess.Popen(cmd, env={**env, "PIP_PROGRESS_BAR": "off"}, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1) as proceso:
+        assert proceso.stdout is not None
+        for linea in proceso.stdout:
+            sys.stdout.write(linea)
+        sys.stdout.flush()
+        return proceso.wait()
 
 
 def _titulo(pantalla: str, subtitulo: str = "") -> None:
     """Cabecera común de la TUI; ANSI solo en terminal interactiva compatible."""
-    ancho = min(max(shutil.get_terminal_size((72, 20)).columns, 48), 88)
+    ancho = max(8, min(shutil.get_terminal_size((72, 20)).columns - 4, 88))
     color, reset = ("\033[1;36m", "\033[0m") if sys.stdout.isatty() and os.environ.get("TERM") != "dumb" else ("", "")
     if _FONDO_VISUAL:
         reset = "\033[0;40;37m"
@@ -414,8 +481,10 @@ def _estado(texto: str, correcto: bool = True) -> None:
 def _panel(titulo: str, lineas: list[str]) -> None:
     """Bloque de resumen compartido por las pantallas del instalador y desinstalador."""
     print(f"\n  ┌─ {titulo}")
+    ancho = max(10, shutil.get_terminal_size((80, 24)).columns - 9)
     for linea in lineas:
-        print(f"  │  {linea}")
+        for trozo in textwrap.wrap(linea, width=ancho, break_long_words=True, break_on_hyphens=False) or [""]:
+            print(f"  │  {trozo}")
     print("  └")
 
 
@@ -434,6 +503,96 @@ def _pasos_instalador(ancho: int) -> list[str]:
     if sum(map(len, completos)) + 2 * (len(completos) - 1) <= ancho - 4:
         return completos
     return compactos
+
+
+def _mueve_menu(tecla, cursor: int, cantidad: int) -> int:
+    import curses
+    if tecla in (curses.KEY_UP, "k", ord("k")):
+        return (cursor - 1) % cantidad
+    if tecla in (curses.KEY_DOWN, "j", ord("j")):
+        return (cursor + 1) % cantidad
+    return cursor
+
+
+def _fila_menu(pinta, fila: int, columna: int, texto: str, seleccionada: bool) -> None:
+    """Un cursor explícito y contraste; no depende del color para indicar la selección."""
+    import curses
+    pinta(fila, columna, ("❯ " if seleccionada else "  ") + texto,
+          curses.A_REVERSE | curses.A_BOLD if seleccionada else 0)
+
+
+def _menu_curses(stdscr, titulo: str, pregunta: str, opciones: list[str],
+                 detalles=None, inicial=0, pasos=None) -> int | None:
+    """Selector vertical común. Las decisiones nunca se ejecutan al mover el cursor."""
+    import curses
+    color = False
+    curses.curs_set(0)
+    stdscr.keypad(True)
+    try:
+        curses.start_color()
+        if curses.has_colors():
+            curses.init_pair(1, curses.COLOR_CYAN, curses.COLOR_BLACK)
+            curses.init_pair(3, curses.COLOR_WHITE, curses.COLOR_BLACK)
+            stdscr.bkgd(" ", curses.color_pair(3))
+            color = True
+    except curses.error:
+        pass
+    cursor, scroll = inicial, 0
+    stdscr.clear()
+    while True:
+        alto, ancho = stdscr.getmaxyx()
+        stdscr.erase()
+        if alto < 14 or ancho < 40:
+            raise curses.error("terminal demasiado pequeña para el menú")
+        def pinta(y, x, texto, estilo=0):
+            if 0 <= y < alto - 1 and 0 <= x < ancho - 1:
+                if color and not estilo & curses.A_COLOR:
+                    estilo |= curses.color_pair(3)
+                try:
+                    stdscr.addnstr(y, x, texto, ancho-x-1, estilo)
+                except curses.error:
+                    pass
+        cabecera = curses.A_BOLD | (curses.color_pair(1) if color else 0)
+        pinta(0, 0, "═" * (ancho-1), cabecera)
+        pinta(1, 2, f"TRANSLATOR PROJECT / {titulo}", cabecera)
+        pinta(2, 2, pregunta, curses.A_BOLD)
+        pinta(3, 0, "─" * (ancho-1), cabecera)
+        fila = 5
+        if pasos:
+            pinta(4, 2, pasos, curses.A_DIM)
+        visibles = min(len(opciones), max(1, (alto-8)//2))
+        inicio = max(0, min(cursor-visibles+1, len(opciones)-visibles))
+        for i in range(inicio, inicio+visibles):
+            _fila_menu(pinta, fila+i-inicio, 3, opciones[i], i == cursor)
+        fila += visibles
+        if visibles < len(opciones):
+            pinta(fila, 3, f"{inicio+1}–{inicio+visibles} de {len(opciones)} opciones", curses.A_DIM)
+            fila += 1
+        texto = detalles(cursor) if callable(detalles) else detalles or []
+        lineas = [trozo for linea in texto for trozo in
+                  (textwrap.wrap(linea, width=max(1, ancho-8), break_long_words=True) or [""])]
+        capacidad = max(0, alto-fila-4)
+        scroll = min(scroll, max(0, len(lineas)-capacidad))
+        for i, linea in enumerate(lineas[scroll:scroll+capacidad]):
+            pinta(fila+1+i, 3, linea)
+        if len(lineas) > capacidad and capacidad:
+            pinta(alto-3, 2, f"Detalles {scroll+1}–{min(scroll+capacidad, len(lineas))}/{len(lineas)} · PgUp/PgDn", curses.A_DIM)
+        pinta(alto-2, 2, "↑/↓ elegir · Enter confirmar · Esc volver", curses.A_DIM)
+        stdscr.refresh()
+        tecla = stdscr.get_wch()
+        if tecla in (10, 13, curses.KEY_ENTER, "\n", "\r"):
+            return cursor
+        if tecla in (27, "\x1b", "q", "Q"):
+            return None
+        if tecla == curses.KEY_NPAGE:
+            scroll += max(1, capacidad)
+        elif tecla == curses.KEY_PPAGE:
+            scroll = max(0, scroll-max(1, capacidad))
+        else:
+            nuevo = _mueve_menu(tecla, cursor, len(opciones))
+            if nuevo != cursor:
+                scroll = 0
+                cursor = nuevo
 
 
 def _asistente_curses(stdscr, datos: dict, inicial=None):
@@ -455,6 +614,8 @@ def _asistente_curses(stdscr, datos: dict, inicial=None):
         comando = "translate"
         paso = 0
     cursor = 0
+    cursor_resumen = 0
+    scroll_resumen = 0
     modo_otro = False
     enter = (10, 13, curses.KEY_ENTER, "\n", "\r")
     esc = (27, "\x1b")
@@ -500,9 +661,18 @@ def _asistente_curses(stdscr, datos: dict, inicial=None):
             pinta(y + desplazamiento, x, fila, atributo)
         return len(filas)
 
+    paso_anterior = None
+
     def marco(titulo: str, detalle: str, actual: int) -> None:
+        nonlocal paso_anterior
         alto, ancho = stdscr.getmaxyx()
-        stdscr.erase()
+        if alto < 16 or ancho < 40:
+            raise curses.error("terminal demasiado pequeña para revisar todos los datos")
+        if paso_anterior != actual:
+            stdscr.clear()
+            paso_anterior = actual
+        else:
+            stdscr.erase()
         color = (curses.color_pair(1) if fondo_oscuro else 0) | curses.A_BOLD
         pinta(0, 0, "═" * max(0, ancho - 1), color)
         pinta(1, 2, f"TRANSLATOR PROJECT   /   {titulo}", color)
@@ -514,8 +684,7 @@ def _asistente_curses(stdscr, datos: dict, inicial=None):
             attr = color if indice == actual else curses.A_DIM
             pinta(4, x, etiqueta, attr)
             x += len(etiqueta) + 2
-        pinta(alto - 2, 2, "↑/↓ mover   Enter elegir/continuar   Esc volver/cancelar",
-              curses.A_DIM)
+        pinta(alto - 2, 2, "↑/↓ elegir · Enter confirmar · Esc volver", curses.A_DIM)
 
     while True:
         if paso == 0:
@@ -549,8 +718,7 @@ def _asistente_curses(stdscr, datos: dict, inicial=None):
             marco("ASISTENTE DE INSTALACIÓN", "Selecciona el comando que escribirás en la terminal", paso)
             opciones = ["translate  · recomendado", "traducir", "Otro nombre…"]
             for indice, etiqueta in enumerate(opciones):
-                attr = curses.A_REVERSE if indice == cursor else 0
-                pinta(7 + indice * 2, 4, f"[ {indice + 1} ]  {etiqueta}", attr)
+                _fila_menu(pinta, 7 + indice * 2, 4, etiqueta, indice == cursor)
             if modo_otro:
                 pinta(14, 4, f"Nombre: {comando}_", curses.A_REVERSE)
             stdscr.refresh()
@@ -610,7 +778,7 @@ def _asistente_curses(stdscr, datos: dict, inicial=None):
                 attr = curses.A_REVERSE if indice == cursor else 0
                 if indice in elegidos and fondo_oscuro:
                     attr |= curses.color_pair(2)
-                pinta(7 + indice - inicio, 3, fila, attr)
+                pinta(7 + indice - inicio, 3, ("❯ " if indice == cursor else "  ") + fila, attr)
             if no_disponibles:
                 fila_bloqueada = 7 + min(len(modelos), visibles) + 1
                 if fila_bloqueada < alto - 6:
@@ -629,7 +797,7 @@ def _asistente_curses(stdscr, datos: dict, inicial=None):
                                f"⚠ MODELO CON AVISO: {_etiqueta_modelo(modelo_aviso)}",
                                estilo_aviso, 1)
                 pinta_envuelta(alto - 7, 3, modelo_aviso["risk_note"], max_filas=2)
-            total = sum(modelos[i]["size_bytes"] for i in elegidos)
+            total = _descarga_estimada(Path(destino).expanduser(), [modelos[i] for i in elegidos])
             pinta(alto - 4, 3, f"Seleccionados: {len(elegidos)}   Descarga estimada: {_bytes_legibles(total)}",
                   curses.A_BOLD)
             if datos.get("license_unconfirmed"):
@@ -655,40 +823,56 @@ def _asistente_curses(stdscr, datos: dict, inicial=None):
                 raise KeyboardInterrupt
             continue
 
-        marco("ASISTENTE DE INSTALACIÓN", "Confirma la configuración antes de iniciar las comprobaciones", paso)
+        marco("ASISTENTE DE INSTALACIÓN", "Revisa la configuración y elige qué hacer", paso)
         elegidos_orden = [modelos[i] for i in sorted(elegidos)]
+        opciones = ["Continuar a validación", "Volver a modelos", "Cancelar instalación"]
+        for indice, etiqueta in enumerate(opciones):
+            _fila_menu(pinta, 6+indice, 3, etiqueta, indice == cursor_resumen)
         lineas = [(f"Aplicación: {Path(destino).expanduser()}", False), (f"Comando: {comando}", False),
                   ("Modelos: " + ", ".join(f"{m['from']}→{m['to']}" for m in elegidos_orden), False),
-                  (f"Descarga estimada: {_bytes_legibles(sum(m['size_bytes'] for m in elegidos_orden))}", False)]
+                  (f"Descarga estimada: {_bytes_legibles(_descarga_estimada(Path(destino).expanduser(), elegidos_orden))}", False)]
         for modelo in elegidos_orden:
             if modelo.get("risk_note"):
                 lineas.append((f"⚠ MODELO CON AVISO: {_etiqueta_modelo(modelo)}", True))
                 lineas.append((f"Riesgo: {modelo['risk_note']}", False))
-        fila = 7
-        alto = stdscr.getmaxyx()[0]
-        for linea, es_aviso in lineas:
+        alto, ancho = stdscr.getmaxyx()
+        filas = [(trozo, aviso) for linea, aviso in lineas for trozo in
+                 (textwrap.wrap(linea, width=max(1, ancho-8)) or [""])]
+        visible = max(0, alto-14)
+        scroll_resumen = min(scroll_resumen, max(0, len(filas)-visible))
+        for indice, (linea, es_aviso) in enumerate(filas[scroll_resumen:scroll_resumen+visible]):
             estilo = ((curses.color_pair(4) | curses.A_BOLD)
                       if es_aviso and fondo_oscuro else
                       ((curses.A_REVERSE | curses.A_BOLD) if es_aviso else 0))
-            usadas = pinta_envuelta(fila, 4, linea, estilo, max_filas=max(1, alto - fila - 5))
-            fila += usadas + 1
-        if fila >= alto - 3:
-            pinta(alto - 4, 4, "Amplía la terminal para revisar el resumen completo.", curses.A_DIM)
-            fila = alto - 3
-        pinta(alto - 3, 4, "Enter continuar   Esc volver a modelos   q cancelar", curses.A_BOLD)
+            pinta(10+indice, 3, linea, estilo)
+        if len(filas) > visible:
+            pinta(alto-3, 3, f"Detalles {scroll_resumen+1}–{min(scroll_resumen+visible, len(filas))}/{len(filas)} · PgUp/PgDn",
+                  curses.A_DIM)
         stdscr.refresh()
         tecla = stdscr.get_wch()
         if tecla in enter:
-            curses.curs_set(0)
-            return Path(destino).expanduser().absolute(), comando, elegidos_orden
-        if tecla in esc:
+            if cursor_resumen == 0:
+                curses.curs_set(0)
+                return Path(destino).expanduser().absolute(), comando, elegidos_orden
+            if cursor_resumen == 2:
+                raise KeyboardInterrupt
             paso = 2
+            cursor_resumen = 0
+        elif tecla in esc:
+            paso = 2
+            cursor_resumen = 0
         elif tecla in (ord("q"), "q", ord("Q"), "Q"):
             raise KeyboardInterrupt
+        elif tecla == curses.KEY_NPAGE:
+            scroll_resumen += max(1, visible)
+        elif tecla == curses.KEY_PPAGE:
+            scroll_resumen = max(0, scroll_resumen-max(1, visible))
+        else:
+            cursor_resumen = _mueve_menu(tecla, cursor_resumen, len(opciones))
 
 
 def _pantalla_preinstalacion_curses(stdscr, destino: Path, comando: str, modelos: list[dict],
-                                    correctos: list[str], errores: list[str]) -> str:
+                                    correctos: list[str], errores: list[str], reutilizar: bool = False) -> str:
     """Muestra una sola revisión final: instalar, volver a configuración o cancelar."""
     import curses
 
@@ -711,6 +895,11 @@ def _pantalla_preinstalacion_curses(stdscr, destino: Path, comando: str, modelos
     enter = (10, 13, curses.KEY_ENTER, "\n", "\r")
     esc = (27, "\x1b")
     desplazamiento = 0
+    opciones = ([("volver", "Volver al resumen"), ("cancelar", "Cancelar instalación")] if errores
+                else [("instalar", "Reutilizar carpeta e instalar" if reutilizar else "Instalar"),
+                      ("volver", "Volver al resumen"), ("cancelar", "Cancelar instalación")])
+    cursor = 0
+    stdscr.clear()
 
     def pinta(y: int, x: int, texto: str, atributo: int = 0) -> None:
         alto, ancho = stdscr.getmaxyx()
@@ -725,9 +914,12 @@ def _pantalla_preinstalacion_curses(stdscr, destino: Path, comando: str, modelos
     while True:
         alto, ancho = stdscr.getmaxyx()
         stdscr.erase()
+        if alto < 14 or ancho < 40:
+            raise curses.error("terminal demasiado pequeña para revisar todos los datos")
         titulo = "REVISIÓN FINAL"
-        subtitulo = ("Verifica los requisitos; Enter inicia la instalación" if not errores
-                     else "Hay requisitos pendientes; corrígelos antes de instalar")
+        subtitulo = ("Hay requisitos pendientes; corrígelos antes de instalar" if errores
+                     else "La carpeta tiene datos previos; se conservarán" if reutilizar
+                     else "Verifica los requisitos y elige qué hacer")
         cabecera = (curses.color_pair(1) if tiene_color else 0) | curses.A_BOLD
         pinta(0, 0, "═" * max(0, ancho - 1), cabecera)
         pinta(1, 2, f"TRANSLATOR PROJECT   /   {titulo}", cabecera)
@@ -738,43 +930,57 @@ def _pantalla_preinstalacion_curses(stdscr, destino: Path, comando: str, modelos
             pinta(4, x, etiqueta, cabecera if indice == 4 else curses.A_DIM)
             x += len(etiqueta) + 2
 
+        for indice, (_, etiqueta) in enumerate(opciones):
+            _fila_menu(pinta, 6+indice, 3, etiqueta, indice == cursor)
+        inicio_detalles = 7+len(opciones)
         filas = []
 
         def agrega(texto: str, estilo: int = 0) -> None:
             filas.extend((trozo, estilo) for trozo in
                          (textwrap.wrap(texto, width=max(1, ancho - 8), break_long_words=True) or [""]))
 
+        if reutilizar:
+            agrega("⚠ REUTILIZAR CARPETA EXISTENTE",
+                   (curses.color_pair(4) if tiene_color else curses.A_REVERSE) | curses.A_BOLD)
+            agrega("Se conservarán los archivos y modelos previos. Solo se agregarán los archivos "
+                   "propios del programa y los modelos nuevos seleccionados, sin sobrescribir datos ajenos.")
         agrega(f"Destino: {destino}", curses.A_BOLD)
         agrega(f"Comando: {comando}   Modelos: " + ", ".join(f"{m['from']}→{m['to']}" for m in modelos))
-        agrega(f"Descarga estimada: {_bytes_legibles(sum(m['size_bytes'] for m in modelos))}")
+        agrega(f"Descarga estimada: {_bytes_legibles(_descarga_estimada(destino, modelos))}")
         agrega("COMPROBACIONES", cabecera)
-        for correcto in correctos:
-            agrega(f"✓ {correcto}", (curses.color_pair(2) if tiene_color else 0) | curses.A_BOLD)
         for error in errores:
             agrega(f"! {error}", (curses.color_pair(5) if tiene_color else 0) | curses.A_BOLD)
-        visible = max(1, alto - 10)
+        for correcto in correctos:
+            agrega(f"✓ {correcto}")
+        visible = max(0, alto - inicio_detalles - 3)
         desplazamiento = min(desplazamiento, max(0, len(filas) - visible))
         for indice, (texto, estilo) in enumerate(filas[desplazamiento:desplazamiento + visible]):
-            pinta(7 + indice, 3, texto, estilo)
-        if len(filas) > visible:
+            if texto.startswith("✓ "):
+                pinta(inicio_detalles + indice, 3, "✓", (curses.color_pair(2) if tiene_color else 0) | curses.A_BOLD)
+                pinta(inicio_detalles + indice, 5, texto[2:], estilo)
+            else:
+                pinta(inicio_detalles + indice, 3, texto, estilo)
+        if len(filas) > visible and visible:
             pinta(alto - 3, 3,
-                  f"Mostrando {desplazamiento + 1}–{min(len(filas), desplazamiento + visible)} de {len(filas)} líneas",
+                  f"Detalles {desplazamiento + 1}–{min(len(filas), desplazamiento + visible)}/{len(filas)} · PgUp/PgDn",
                   curses.A_DIM)
-        pie = ("↑/↓ revisar   Enter instalar   Esc volver a configuración   q cancelar" if not errores
-               else "↑/↓ revisar   Requisitos pendientes   Esc volver a configuración   q salir")
-        pinta(alto - 2, 2, pie, curses.A_DIM)
+        pinta(alto - 2, 2, "↑/↓ elegir · Enter confirmar · Esc volver", curses.A_DIM)
         stdscr.refresh()
         tecla = stdscr.get_wch()
-        if tecla in (curses.KEY_UP, ord("k"), "k"):
-            desplazamiento = max(0, desplazamiento - 1)
-        elif tecla in (curses.KEY_DOWN, ord("j"), "j"):
-            desplazamiento = min(max(0, len(filas) - visible), desplazamiento + 1)
-        elif tecla in enter and not errores:
-            return "instalar"
-        elif tecla in esc:
+        if tecla in enter:
+            return opciones[cursor][0]
+        if tecla in esc:
             return "volver"
-        elif tecla in (ord("q"), "q", ord("Q"), "Q"):
+        if tecla in (ord("q"), "q", ord("Q"), "Q", "n", "N"):
             return "cancelar"
+        if reutilizar and not errores and tecla in ("s", "S", ord("s"), ord("S")):
+            return "instalar"
+        if tecla == curses.KEY_NPAGE:
+            desplazamiento += max(1, visible)
+        elif tecla == curses.KEY_PPAGE:
+            desplazamiento = max(0, desplazamiento-max(1, visible))
+        else:
+            cursor = _mueve_menu(tecla, cursor, len(opciones))
 
 
 def _revision_con_comprobaciones(stdscr, destino, comando, modelos):
@@ -782,22 +988,64 @@ def _revision_con_comprobaciones(stdscr, destino, comando, modelos):
     import curses
     try:
         curses.start_color()
-        if curses.has_colors():
+        color = curses.has_colors()
+        if color:
+            curses.init_pair(1, curses.COLOR_CYAN, curses.COLOR_BLACK)
             curses.init_pair(3, curses.COLOR_WHITE, curses.COLOR_BLACK)
             stdscr.bkgd(" ", curses.color_pair(3))
         curses.curs_set(0)
-        stdscr.erase()
+        stdscr.clear()
         alto, ancho = stdscr.getmaxyx()
-        for fila, texto in enumerate(("TRANSLATOR PROJECT / REVISIÓN FINAL", "5/5 VALIDACIÓN",
-                                      "Comprobando permisos, espacio y fuentes HTTPS…",
-                                      "Todavía no se ha modificado ningún archivo."), 1):
-            if fila < alto - 1:
-                stdscr.addnstr(fila, 2, texto, max(0, ancho - 3), curses.A_BOLD if fila == 1 else 0)
+        cabecera = (curses.color_pair(1) if color else 0) | curses.A_BOLD
+        def pinta(fila, columna, texto, estilo=0):
+            if fila < alto - 1 and columna < ancho - 1:
+                stdscr.addnstr(fila, columna, texto, ancho - columna - 1, estilo)
+        pinta(0, 0, "═" * max(0, ancho - 1), cabecera)
+        pinta(1, 2, "TRANSLATOR PROJECT   /   REVISIÓN FINAL", cabecera)
+        pinta(2, 2, "Comprobando permisos, espacio y fuentes HTTPS…")
+        pinta(3, 0, "─" * max(0, ancho - 1), cabecera)
+        x = 2
+        for indice, etiqueta in enumerate(_pasos_instalador(ancho)):
+            pinta(4, x, etiqueta, cabecera if indice == 4 else curses.A_DIM)
+            x += len(etiqueta) + 2
+        pinta(7, 3, "Todavía no se ha modificado ningún archivo.")
         stdscr.refresh()
     except curses.error:
         pass
     correctos, errores = revisar_requisitos(destino, comando, modelos)
-    return _pantalla_preinstalacion_curses(stdscr, destino, comando, modelos, correctos, errores), errores
+    reutilizar = not errores and _requiere_reutilizacion(destino)
+    accion = _pantalla_preinstalacion_curses(stdscr, destino, comando, modelos, correctos, errores, reutilizar)
+    return accion, errores, reutilizar
+
+
+def _flujo_curses(stdscr, datos: dict):
+    """Conserva una sola sesión curses entre las cinco pantallas y al volver desde validación."""
+    import curses
+    alto, ancho = stdscr.getmaxyx()
+    if alto < 16 or ancho < 40:
+        raise curses.error("terminal demasiado pequeña para revisar todos los datos")
+    configuracion = None
+    while True:
+        configuracion = _asistente_curses(stdscr, datos, configuracion)
+        accion, errores, reutilizar = _revision_con_comprobaciones(stdscr, *configuracion)
+        if accion == "volver":
+            continue
+        if accion != "instalar" or errores:
+            return None, 1 if errores else 0, False, None
+        directorio = _directorio_launcher()
+        agregar_path = False
+        if str(directorio) not in os.environ.get("PATH", "").split(os.pathsep):
+            perfil = _perfil_shell()
+            if not perfil.is_symlink() and (not perfil.exists() or perfil.is_file()) and _ruta_escribible(perfil):
+                respuesta = _menu_curses(stdscr, "CONFIGURACIÓN DEL COMANDO", "¿Agregar el comando al PATH?",
+                    ["Sí, añadir al PATH", "No, conservar mi configuración"],
+                    [f"Se añadiría un bloque identificado a: {perfil}",
+                     f"Si eliges No, puedes usar el comando por su ruta: {directorio / configuracion[1]}"],
+                    pasos="5/5 VALIDACIÓN", inicial=1)
+                if respuesta is None:
+                    continue
+                agregar_path = respuesta == 0
+        return configuracion, 0, reutilizar, agregar_path
 
 
 def _valida_instalacion(destino: Path) -> dict | None:
@@ -882,15 +1130,17 @@ def _perfil_shell() -> Path:
     return Path.home() / ".profile"
 
 
-def _agrega_path(directorio: Path) -> Path | bool | None:
+def _agrega_path(directorio: Path, *, autorizado: bool | None = None) -> Path | bool | None:
     if str(directorio) in os.environ.get("PATH", "").split(os.pathsep):
         return None
     perfil = _perfil_shell()
-    print(f"\nPara que el comando funcione desde una terminal nueva, hay que agregar {directorio} al PATH.")
+    if autorizado is None:
+        print(f"\nPara que el comando funcione desde una terminal nueva, hay que agregar {directorio} al PATH.")
     if perfil.is_symlink() or (perfil.exists() and not perfil.is_file()):
         return False
-    respuesta = input(f"¿Agrego un bloque identificado al final de {perfil}? [s/N]: ").strip().lower()
-    if respuesta not in ("s", "si", "sí"):
+    if autorizado is None:
+        autorizado = input(f"¿Agrego un bloque identificado al final de {perfil}? [s/N]: ").strip().lower() in ("s", "si", "sí")
+    if not autorizado:
         return False
     contenido = perfil.read_text(encoding="utf-8") if perfil.is_file() else ""
     if MARCADOR_PATH not in contenido:
@@ -906,14 +1156,22 @@ def _archivos_distribuibles() -> list[str]:
                   and not any(p.is_symlink() for p in (RAIZ / nombre).parents if p != RAIZ and p.is_relative_to(RAIZ)))
 
 
-def _verifica_destino(destino: Path) -> dict:
+def _requiere_reutilizacion(destino: Path) -> bool:
+    """Una carpeta con datos previos sin marcador necesita consentimiento explícito."""
+    return destino.is_dir() and not _valida_instalacion(destino) and any(destino.iterdir())
+
+
+def _verifica_destino(destino: Path, *, permitir_reutilizar: bool = False) -> dict:
     if destino.is_symlink() or destino.resolve() == RAIZ or destino.resolve().is_relative_to(RAIZ):
         raise ValueError("elige una carpeta distinta al repositorio fuente, sin enlace simbólico")
     if destino.exists() and not destino.is_dir():
         raise ValueError(f"la ruta no es una carpeta: {destino}")
     datos = _valida_instalacion(destino)
-    if destino.exists() and any(destino.iterdir()) and not datos:
-        raise ValueError(f"la carpeta no es una instalación administrada y contiene archivos: {destino}")
+    marcador = destino / ".translator-install.json"
+    if not datos and (marcador.exists() or marcador.is_symlink()):
+        raise ValueError(f"el marcador de instalación no es válido; no se sobrescribe: {marcador}")
+    if _requiere_reutilizacion(destino) and not permitir_reutilizar:
+        raise ValueError(f"la carpeta contiene archivos previos; confirma su reutilización: {destino}")
     anteriores = set((datos or {}).get("managed_files", []))
     for nombre in _archivos_distribuibles():
         ruta = destino / nombre
@@ -938,9 +1196,9 @@ def _escribe_seguro(ruta: Path, contenido: bytes, modo: int = 0o644) -> None:
         Path(temporal).unlink(missing_ok=True)
 
 
-def _copia_aplicacion(destino: Path) -> bool:
+def _copia_aplicacion(destino: Path, *, permitir_reutilizar: bool = False) -> bool:
     """Copia exclusivamente archivos publicados, sin seguir enlaces ni tocar archivos añadidos."""
-    datos = _verifica_destino(destino)
+    datos = _verifica_destino(destino, permitir_reutilizar=permitir_reutilizar)
     archivos = _archivos_distribuibles()
     nueva = not datos
     for nombre in archivos:
@@ -1152,8 +1410,79 @@ def _quita_bloque_path(perfil: Path) -> bool:
     return bool(cantidad)
 
 
+def _resumen_desinstalacion(seleccion, halladas):
+    """Información y restricciones comunes a ambas interfaces; no modifica nada."""
+    resumen = []
+    for destino, _ in seleccion:
+        cmds = _candidatos_launcher(destino)
+        resumen.extend([f"Aplicación: {destino}",
+                        f"Comando(s): {', '.join(str(p) for p in cmds) if cmds else 'ninguno coincidente'}"])
+    resumen.append("Los archivos y modelos sin inventario verificable se conservarán.")
+    cache = Path(os.environ.get("TRADUCOR_CACHE") or Path.home() / ".cache" / "traductor").expanduser()
+    cache_motor = cache / "motor-venv"
+    try:
+        pendientes = set(_lee_registro()) - {str(r.resolve()) for r, _ in seleccion}
+    except (OSError, ValueError):
+        pendientes = {"desconocida"}
+    queda_otro = len(seleccion) < len(halladas) or bool(pendientes)
+    puede_borrar = _cache_propio(cache) and not queda_otro
+    nota = ""
+    if cache_motor.exists() and queda_otro:
+        nota = f"Se conservará el entorno compartido porque otra instalación puede seguir usándolo: {cache_motor}"
+    elif cache_motor.exists() and not puede_borrar:
+        nota = f"Se conservará el entorno porque no se puede verificar que sea propio del proyecto: {cache_motor}"
+    return resumen, cache, puede_borrar, nota
+
+
+def _seleccion_desinstalacion_curses(stdscr, halladas):
+    """Selecciona primero y confirma después. Cancelar es la opción segura del borrado."""
+    opciones = [f"{i}. {datos.get('command', 'sin comando')} · {ruta.name}"
+                for i, (ruta, datos) in enumerate(halladas, 1)]
+    todas = len(halladas) > 1
+    if todas:
+        opciones.append(f"Todas las instalaciones ({len(halladas)})")
+    opciones.append("Cancelar")
+    cursor = 0
+    while True:
+        def detalles(indice):
+            if indice < len(halladas):
+                ruta, datos = halladas[indice]
+                return [f"Carpeta: {ruta}", f"Comando: {datos.get('command', 'no registrado')}"]
+            if todas and indice == len(halladas):
+                return [f"{ruta} · {datos.get('command', 'sin comando')}" for ruta, datos in halladas]
+            return ["No se modificará ningún archivo."]
+        opcion = _menu_curses(stdscr, "DESINSTALADOR", "Elige las instalaciones que quieres quitar",
+                              opciones, detalles, inicial=cursor, pasos="1/2 INSTALACIONES · 2/2 CONFIRMACIÓN")
+        if opcion is None or opcion == len(opciones)-1:
+            return None
+        cursor = opcion
+        seleccion = halladas if todas and opcion == len(halladas) else [halladas[opcion]]
+        resumen, cache, puede_borrar, nota = _resumen_desinstalacion(seleccion, halladas)
+        borrar_cache = False
+        if puede_borrar:
+            respuesta = _menu_curses(stdscr, "DESINSTALADOR", "¿Qué hacer con el entorno del motor local?",
+                                      ["Conservar entorno y caché", "Eliminar entorno y caché"],
+                                      [f"Entorno compartido: {cache / 'motor-venv'}",
+                                       "Contiene las dependencias del motor. Puedes conservarlo para otra instalación."],
+                                      pasos="2/2 CONFIRMACIÓN · ENTORNO")
+            if respuesta is None:
+                continue
+            borrar_cache = respuesta == 1
+            nota = f"{'Se eliminará' if borrar_cache else 'Se conservará'} el entorno: {cache / 'motor-venv'}"
+        if nota:
+            resumen.append(nota)
+        confirmar = _menu_curses(stdscr, "DESINSTALADOR", "¿Confirmas la desinstalación?",
+                                  ["Sí, desinstalar", "No, cancelar", "Volver a instalaciones"],
+                                  resumen, inicial=1, pasos="2/2 CONFIRMACIÓN")
+        if confirmar == 0:
+            return seleccion, cache, borrar_cache
+        if confirmar == 1:
+            return None
+        # Esc y Volver regresan sin realizar cambios.
+
+
 def desinstalar() -> int:
-    """Descubre y elimina una o todas las instalaciones administradas con confirmación S/N."""
+    """Descubre y elimina instalaciones administradas solo tras confirmación explícita."""
     if os.name == "nt":
         print("El desinstalador con limpieza del PATH está disponible por ahora en macOS y Linux.", file=sys.stderr)
         return 2
@@ -1161,8 +1490,25 @@ def desinstalar() -> int:
         print("El desinstalador requiere una terminal interactiva para confirmar el borrado.", file=sys.stderr)
         return 2
     try:
-        with _sesion_visual("DESINSTALADOR"):
-            return _desinstalar_confirmado()
+        halladas = _instalaciones_encontradas()
+        if not halladas:
+            print("No se encontraron instalaciones administradas de Translator Project.")
+            return 0
+        if sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM") != "dumb":
+            try:
+                import curses
+                plan = curses.wrapper(_seleccion_desinstalacion_curses, halladas)
+            except ImportError:
+                pass
+            except curses.error:
+                print("La terminal no admite el menú visual; usaré el modo de texto.")
+            else:
+                if plan is None:
+                    print("Cancelado; no se modificó nada.")
+                    return 0
+                with _sesion_visual("DESINSTALACIÓN · RESULTADO"):
+                    return _ejecuta_desinstalacion(*plan)
+        return _desinstalar_confirmado(halladas)
     except (KeyboardInterrupt, EOFError):
         print("\nDesinstalación interrumpida.")
         return 130
@@ -1171,57 +1517,44 @@ def desinstalar() -> int:
         return 1
 
 
-def _desinstalar_confirmado() -> int:
-    halladas = _instalaciones_encontradas()
+def _desinstalar_confirmado(halladas) -> int:
+    """Alternativa numerada legible sin ANSI; conserva los atajos anteriores."""
     _titulo("Desinstalador", "Selecciona las instalaciones administradas que quieres quitar")
-    if not halladas:
-        print("No se encontraron instalaciones administradas de Translator Project.")
-        return 0
     _seccion("1/2", "Instalaciones")
-    lineas = [f"[{i}] {ruta}  ·  comando: {datos.get('command', 'no registrado')}"
+    lineas = [f"[{i}] {ruta} · comando: {datos.get('command', 'no registrado')}"
               for i, (ruta, datos) in enumerate(halladas, 1)]
-    _panel(f"{len(halladas)} INSTALACIÓN(ES) DETECTADA(S)", lineas)
-    print("  [a] Todas     [q] Cancelar")
-    opcion = input("  Elige número, a o q: ").strip().lower()
-    if opcion in ("q", "salir", "cancelar"):
+    lineas.extend([f"[{len(halladas)+1}] Todas", f"[{len(halladas)+2}] Cancelar"])
+    _panel(f"{len(halladas)} instalación(es) detectada(s)", lineas)
+    opcion = input("  Elige el número de la opción: ").strip().lower()
+    if opcion in ("q", "salir", "cancelar", str(len(halladas)+2)):
         print("Cancelado; no se modificó nada.")
         return 0
-    if opcion == "a":
+    if opcion in ("a", "todas", str(len(halladas)+1)):
         seleccion = halladas
     elif opcion.isdigit() and 1 <= int(opcion) <= len(halladas):
         seleccion = [halladas[int(opcion) - 1]]
     else:
         print("Selección inválida; no se modificó nada.", file=sys.stderr)
         return 1
+    resumen, cache, puede_borrar, nota = _resumen_desinstalacion(seleccion, halladas)
     _seccion("2/2", "Resumen y confirmación")
-    _titulo("Confirmación", "Nada se quitará hasta que respondas S")
-    resumen = []
-    for destino, datos in seleccion:
-        cmds = _candidatos_launcher(destino)
-        resumen.append(f"Aplicación: {destino}")
-        resumen.append(f"Comando(s): {', '.join(str(p) for p in cmds) if cmds else 'ninguno coincidente'}")
     _panel("SE QUITARÁ", resumen)
-    cache = Path(os.environ.get("TRADUCOR_CACHE") or Path.home() / ".cache" / "traductor").expanduser()
-    cache_motor = cache / "motor-venv"
-    cache_motor_seguro = _cache_propio(cache)
-    try:
-        pendientes = set(_lee_registro()) - {str(r.resolve()) for r, _ in seleccion}
-    except (OSError, ValueError):
-        pendientes = {"desconocida"}
-    queda_otro = len(seleccion) < len(halladas) or bool(pendientes)
     borrar_cache = False
-    if cache_motor_seguro and not queda_otro:
-        _panel("OPCIÓN ADICIONAL", [f"Entorno del motor: {cache_motor}",
-                                    "Solo contiene dependencias compartidas; los modelos están en cada app."])
+    if puede_borrar:
+        _panel("OPCIÓN ADICIONAL", [f"Entorno del motor: {cache / 'motor-venv'}",
+                                    "Contiene dependencias compartidas; los modelos están en cada app."])
         borrar_cache = input("¿Eliminar también ese entorno y caché? [S/N]: ").strip().lower() in ("s", "si", "sí", "y", "yes")
-    elif cache_motor.exists() and not queda_otro:
-        print(f"  No se ofrecerá borrar el entorno porque la ruta no es verificable: {cache_motor}.")
-    elif cache_motor.exists():
-        print(f"  Se conservará el entorno compartido: otra instalación seguirá usándolo ({cache_motor}).")
+    elif nota:
+        print(nota)
     confirmar = input("\n¿Continuar con la desinstalación? [S/N]: ").strip().lower()
     if confirmar not in ("s", "si", "sí", "y", "yes"):
         print("Cancelado; no se modificó nada.")
         return 0
+    return _ejecuta_desinstalacion(seleccion, cache, borrar_cache)
+
+
+def _ejecuta_desinstalacion(seleccion, cache: Path, borrar_cache: bool) -> int:
+    cache_motor = cache / "motor-venv"
     total_quitados = total_preservados = 0
     perfiles = set()
     for destino, datos in seleccion:
@@ -1280,7 +1613,9 @@ def ejecutar() -> int:
         return 2
 
     try:
-        configuracion = None
+        usar_curses = False
+        reutilizar = False
+        agregar_path = None
         if os.environ.get("TERM") != "dumb":
             try:
                 import curses
@@ -1288,10 +1623,14 @@ def ejecutar() -> int:
                 print(f"La interfaz de pantalla completa no está disponible ({error}); usaré el modo de texto.")
             else:
                 try:
-                    configuracion = curses.wrapper(_asistente_curses, catalogo())
+                    configuracion, codigo, reutilizar, agregar_path = curses.wrapper(_flujo_curses, catalogo())
+                    if configuracion is None:
+                        return codigo
+                    destino, comando, modelos = configuracion
+                    usar_curses = True
                 except curses.error as error:
                     print(f"La terminal no pudo abrir la interfaz de pantalla completa ({error}); usaré el modo de texto.")
-        if configuracion is None:
+        if not usar_curses:
             _titulo("Asistente de instalación", "Prepararemos la app, el comando y los modelos locales")
             _titulo("Paso 1 de 5 · Ubicación", "Elige dónde vivirá la aplicación")
             destino = _elige_carpeta()
@@ -1300,34 +1639,6 @@ def ejecutar() -> int:
             modelos = _elige_modelos(catalogo())
             _titulo("Paso 4 de 5 · Resumen")
             _panel("CONFIGURACIÓN", [str(destino), comando, ", ".join(f"{m['from']}→{m['to']}" for m in modelos)])
-        else:
-            destino, comando, modelos = configuracion
-        usar_curses = configuracion is not None
-        if usar_curses:
-            import curses
-            while True:
-                try:
-                    accion, errores = curses.wrapper(_revision_con_comprobaciones, destino, comando, modelos)
-                except curses.error as error:
-                    print(f"La terminal no pudo mostrar la revisión completa ({error}); usaré el modo de texto.")
-                    usar_curses = False
-                    break
-                if accion == "volver":
-                    try:
-                        configuracion = curses.wrapper(_asistente_curses, catalogo(), configuracion)
-                    except curses.error as error:
-                        print(f"La terminal no pudo volver al asistente ({error}); usaré el modo de texto.")
-                        usar_curses = False
-                        break
-                    destino, comando, modelos = configuracion
-                    continue
-                if accion == "cancelar":
-                    return 1 if errores else 0
-                if errores:
-                    return 1
-                _verifica_launcher_disponible(comando, destino)
-                break
-        if not usar_curses:
             correctos, errores = revisar_requisitos(destino, comando, modelos)
             _titulo("Paso 5 de 5 · Validación", "Todavía no se han cambiado archivos ni instalado dependencias")
             for nota in correctos:
@@ -1341,7 +1652,7 @@ def ejecutar() -> int:
             _titulo("Validación · Confirmación", "Revisa el resumen y confirma para continuar")
             _estado("Todos los requisitos previos están listos.")
             _verifica_launcher_disponible(comando, destino)
-            total = sum(m["size_bytes"] for m in modelos)
+            total = _descarga_estimada(destino, modelos)
             resumen = [f"Aplicación: {destino}"]
             if (destino / ".translator-install.json").is_file():
                 resumen.append("Actualización: conserva modelos y archivos añadidos")
@@ -1349,13 +1660,29 @@ def ejecutar() -> int:
                             "Modelos: " + ", ".join(m["from"] + "→" + m["to"] for m in modelos),
                             f"Descarga de modelos: aproximadamente {_bytes_legibles(total)}"])
             _panel("RESUMEN", resumen)
-            confirmar = input("\n¿Continuar con la instalación? [S/n]: ").strip().lower()
-            if confirmar in ("n", "no"):
+            reutilizar = _requiere_reutilizacion(destino)
+            if reutilizar:
+                _panel("REUTILIZAR CARPETA EXISTENTE", [
+                    "Se conservarán los archivos y modelos previos sin sobrescribir datos ajenos.",
+                    "Solo se agregarán los archivos propios del programa y los modelos nuevos seleccionados."])
+                confirmar = input("\n¿Reutilizar esta carpeta e instalar? [S/N]: ").strip().lower()
+                aceptado = confirmar in ("s", "si", "sí")
+            else:
+                confirmar = input("\n¿Continuar con la instalación? [S/n]: ").strip().lower()
+                aceptado = confirmar in ("", "s", "si", "sí")
+            if not aceptado:
                 print("Instalación cancelada; no se copiaron archivos.")
                 return 0
+            directorio = _directorio_launcher()
+            agregar_path = False
+            if str(directorio) not in os.environ.get("PATH", "").split(os.pathsep):
+                perfil = _perfil_shell()
+                if not perfil.is_symlink() and (not perfil.exists() or perfil.is_file()) and _ruta_escribible(perfil):
+                    print(f"El comando se instalará en {directorio}.")
+                    agregar_path = input(f"¿Añadir un bloque identificado al PATH en {perfil}? [s/N]: ").strip().lower() in ("s", "sí", "si")
 
         with _sesion_visual("INSTALACIÓN · PASO 5/5"):
-            return _instala_configuracion(destino, comando, modelos)
+            return _instala_configuracion(destino, comando, modelos, permitir_reutilizar=reutilizar, agregar_path=agregar_path)
     except (KeyboardInterrupt, EOFError):
         print("\nInstalación interrumpida; si ya había empezado, vuelve a ejecutar el asistente para completarla.")
         return 130
@@ -1364,13 +1691,14 @@ def ejecutar() -> int:
         return 1
 
 
-def _instala_configuracion(destino: Path, comando: str, modelos: list[dict]) -> int:
+def _instala_configuracion(destino: Path, comando: str, modelos: list[dict],
+                          *, permitir_reutilizar: bool = False, agregar_path: bool | None = None) -> int:
     print("\nCopiando la aplicación...")
     _verifica_launcher_disponible(comando, destino)
-    nueva = _copia_aplicacion(destino)
+    nueva = _copia_aplicacion(destino, permitir_reutilizar=permitir_reutilizar)
     launcher = _instala_launcher(comando, destino)
     _guarda_configuracion(destino, comando, None)
-    en_path = _agrega_path(launcher.parent)
+    en_path = _agrega_path(launcher.parent, autorizado=agregar_path)
     _guarda_configuracion(destino, comando, en_path)
     disponible_path = en_path is not False
     if not disponible_path:
@@ -1380,12 +1708,12 @@ def _instala_configuracion(destino: Path, comando: str, modelos: list[dict]) -> 
     for modelo in modelos:
         par = f"{modelo['from']} → {modelo['to']}"
         print(f"\nInstalando el modelo {par} ({modelo['license']})...")
-        proceso = subprocess.run([
+        codigo = _ejecuta_modelo([
             sys.executable, str(destino / "translate.py"), "--instalar",
             "--desde", _codigo_para_cli(modelo["from"]),
             "--idioma", _codigo_para_cli(modelo["to"])
         ], env={**os.environ, "PYTHONUNBUFFERED": "1", "PIP_NO_COLOR": "1", "PIP_DISABLE_PIP_VERSION_CHECK": "1"})
-        if proceso.returncode:
+        if codigo:
             fallidos.append(par)
 
     if fallidos:
@@ -1401,6 +1729,6 @@ def _instala_configuracion(destino: Path, comando: str, modelos: list[dict]) -> 
     print(f"Prueba el comando: {comando} --estado")
     if not disponible_path:
         print(f"O ejecútalo ahora como: {launcher} --estado")
-    else:
+    elif isinstance(en_path, Path):
         print("Abre una terminal nueva para que se aplique el PATH actualizado.")
     return 0

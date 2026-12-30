@@ -54,12 +54,12 @@ python translate.py --instalar
 En una terminal interactiva te pregunta dónde copiar la aplicación y qué comando instalar (`translate` o `traducir`).
 De forma predeterminada propone `~/utilities/translator` y `translate`. Instala el lanzador en `~/.local/bin`; si esa
 carpeta no está en tu `PATH`, te pregunta si quieres añadir un bloque identificado al perfil del shell. No crea un alias.
-El asistente usa una interfaz de pantalla completa: las flechas mueven la selección, la barra espaciadora marca modelos
-y Enter avanza por ubicación, comando, modelos y resumen. El desinstalador comparte la presentación de pasos y paneles.
-No hay dependencias nuevas: usa `curses` de la biblioteca estándar cuando la terminal lo admite, con fondo oscuro,
-avisos largos ajustados al ancho y un resumen que respeta el alto disponible. La revisión previa y la confirmación
-final conservan esa misma interfaz. Al salir, curses restaura la terminal.
-Conserva un modo de texto legible para `TERM=dumb` o terminales incompatibles.
+Los asistentes de instalación y desinstalación usan menús verticales: ↑/↓ mueve la opción resaltada con ❯,
+Enter confirma esa opción, Esc regresa o cancela, y Espacio marca o desmarca modelos. La barra superior
+solo indica el avance. Si los detalles superan el espacio disponible, PgUp/PgDn permite recorrerlos.
+No hay dependencias nuevas: usa `curses` de la biblioteca estándar cuando la terminal lo admite, con fondo oscuro.
+Las rutas largas, resultados y mensajes de los subprocesos se ajustan al ancho con márgenes.
+Al salir, se restaura la terminal. Conserva un modo de texto numerado para `TERM=dumb` o terminales incompatibles.
 
 Antes de copiar archivos o instalar dependencias, verifica plataforma y Python (3.9 o posterior), permisos y
 colisiones de rutas, espacio en disco, certificados HTTPS, acceso a las fuentes de los modelos seleccionados y, si
@@ -68,14 +68,17 @@ El asistente requiere macOS o Linux, una terminal interactiva y Python 3.11–3.
 el espacio con el tamaño de los paquetes, hasta 1 GiB descomprimido por modelo, 512 MiB para un entorno nuevo y el
 paquete temporal más grande.
 Al volver a ejecutar el asistente, actualiza los archivos propios de la aplicación y conserva modelos y archivos que
-hayas añadido a la carpeta instalada.
+hayas añadido a la carpeta instalada. Si una desinstalación dejó archivos o modelos anteriores sin marcador,
+el asistente permite reutilizar esa carpeta eligiendo «Reutilizar carpeta e instalar» y pulsando Enter
+(S/N en modo texto), siempre que no haya colisiones.
+No reclama como propios ni sobrescribe los archivos anteriores.
 Si falla un modelo, lo indica como instalación parcial y muestra el comando para reintentar solo ese par; no presenta
 el resultado como instalación completa.
 
 El selector ofrece los modelos del espejo con licencia identificada y deja seleccionados los dos pares base: inglés →
-español y español → inglés. La versión 1.9 de español → inglés lleva una advertencia por reportes públicos de
-resultados defectuosos. Tú decides si instalarla. El motor admite los paquetes Argos con SentencePiece o BPE;
-comprueba el archivo y ejecuta una inferencia de prueba antes de informar que el modelo está listo. También muestra, aparte, los diez pares
+español y español → inglés. Ambos están disponibles; tú decides cuáles instalar. La versión 1.9 de español → inglés
+utiliza BPE en lugar de SentencePiece. El motor admite ambos tokenizadores, comprueba el archivo y ejecuta una
+inferencia de prueba antes de informar que el modelo está listo. También muestra, aparte, los diez pares
 de Argos que no declaran licencia; no se ofrecen ni se descargan desde este proyecto.
 
 Las tres librerías (`ctranslate2`, `sentencepiece` y `sacremoses`) quedan en un entorno separado de Python, normalmente
@@ -95,9 +98,10 @@ Para quitar una instalación creada por el asistente, ejecuta:
 translate --desinstalar
 ```
 
-El desinstalador enumera las copias con marcador válido y lanzador administrado coincidente, o registradas por el instalador; puedes elegir un número,
-`a` para todas o `q` para cancelar. Después muestra qué aplicación, modelos y comandos quitará y pide confirmación
-escrita S/N. Conserva archivos añadidos por ti y cualquier lanzador o línea ajena del PATH. Si elegiste todas las
+El desinstalador enumera las copias con marcador válido y lanzador administrado coincidente, o registradas por el
+instalador. Usa las flechas para elegir una instalación, todas (si hay varias) o Cancelar. Después muestra qué
+aplicaciones y comandos quitará. Elige «Sí, desinstalar» explícitamente: la confirmación deja «No, cancelar»
+preseleccionada por seguridad. En modo texto se elige por número y se confirma S/N. Conserva archivos añadidos por ti y cualquier lanzador o línea ajena del PATH. Si elegiste todas las
 copias, pregunta por separado si quieres quitar `motor-venv`, que contiene las dependencias del motor local. Esa opción
 solo aparece cuando no queda otra instalación administrada, y borra únicamente ese directorio dentro de la ruta
 configurada por `TRADUCOR_CACHE` (o `~/.cache/traductor`), y únicamente si posee un marcador de propiedad.
