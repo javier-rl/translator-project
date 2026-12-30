@@ -6,8 +6,9 @@
     python translate.py --carpeta articulos/              -> traduce todos los formatos compatibles de la carpeta
     python translate.py pagina.html --idioma es-ES        -> español de España (por defecto, es-MX)
     python translate.py pagina.html --sin-traducir        -> solo saca el texto del HTML
-    python translate.py --instalar                        -> deja el motor local listo (una vez, gratis)
-    python translate.py --instalar --idioma fr-FR        -> el motor local de inglés a francés
+    python translate.py --instalar                        -> asistente de primera instalación en terminal
+    python translate.py --instalar --desde en --idioma fr-FR -> instala ese par en la carpeta actual
+    translate --desinstalar                               -> elimina la instalación administrada
     python translate.py --estado                          -> qué motores hay disponibles ahora
 
 **Qué es esto.** Un paquete independiente: no necesita nada de ningún otro proyecto. Se copia la carpeta a donde
@@ -54,6 +55,7 @@ import os
 import platform
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
@@ -70,6 +72,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import idiomas  # noqa: E402
 from claves import clave  # noqa: E402
+from tokenizacion import BPE, archivo_tokenizador  # noqa: E402
 
 # ---------------------------------------------------------------------------------------------- ajustes
 
@@ -104,6 +107,21 @@ class FalloMotor(RuntimeError):
 
 # ------------------------------------------------------------------------------------- las claves y el caché
 
+def modelo_completo(carpeta: Path, desde: str, hasta: str) -> bool:
+    """Comprueba estructura mínima y metadatos; la prueba del motor valida la carga real."""
+    try:
+        meta = carpeta / "metadata.json"
+        pesos = carpeta / "model" / "model.bin"
+        if (carpeta.is_symlink() or (carpeta / "model").is_symlink() or meta.is_symlink()
+                or pesos.is_symlink() or not pesos.is_file() or not pesos.stat().st_size
+                or not archivo_tokenizador(carpeta)):
+            return False
+        datos = json.loads(meta.read_text(encoding="utf-8"))
+        return datos.get("from_code") == desde and datos.get("to_code") == hasta
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def modelo_local(ruta: Path | None = None, desde: str = "en", hasta: str = "es") -> Path:
     """Dónde está (o dónde va) el modelo local de un par de idiomas.
 
@@ -113,7 +131,7 @@ def modelo_local(ruta: Path | None = None, desde: str = "en", hasta: str = "es")
     if ruta:
         return ruta
     for carpeta in (carpeta_modelo(desde, hasta), carpeta_modelo(desde, hasta, en_cache=True)):
-        if (carpeta / "model").is_dir() and (carpeta / "sentencepiece.model").is_file():
+        if modelo_completo(carpeta, desde, hasta):
             return carpeta
     return carpeta_modelo(desde, hasta)
 
@@ -294,17 +312,17 @@ def tiene_librerias(python: Path) -> bool:
 def crear_venv(destino: Path | None = None) -> Path | None:
     """Crea el entorno del motor local (o repara el que quedó a medias). Devuelve su Python."""
     destino = destino or dir_venv()
+    if destino.is_symlink() or destino.parent.is_symlink():
+        print(f"   no se sigue un enlace para el entorno propio: {destino}")
+        return None
+    marca = destino / ".translator-engine"
     if destino.exists() and not (destino / "pyvenv.cfg").is_file():
-        # quedó a medias (una instalación interrumpida): se rehace. Solo dentro del caché, nunca fuera.
-        try:
-            destino.resolve().relative_to(CACHE.resolve())
-        except ValueError:
-            print(f"   {destino} no parece un entorno del motor; no se toca")
-            return None
-        print(f"   el entorno de {destino} había quedado a medias; se rehace")
-        shutil.rmtree(destino, ignore_errors=True)
-    if not (destino / "pyvenv.cfg").is_file():
+        print(f"   el destino del entorno está incompleto; se conserva sin modificar: {destino}")
+        return None
+    if not destino.exists():
         print(f"   creando el entorno propio en {destino}")
+        destino.mkdir(parents=True)
+        marca.write_text("translator-project engine v1\n", encoding="utf-8")
         if subprocess.run([sys.executable, "-m", "venv", str(destino)]).returncode != 0:
             return None
     python_venv = python_del_venv(destino)
@@ -336,6 +354,28 @@ def reejecutar_en_el_motor() -> None:
     sys.stderr.flush()
     os.environ["TRADUCOR_EN_MOTOR"] = "1"
     os.execv(str(python_venv), [str(python_venv), str(Path(__file__).resolve()), *sys.argv[1:]])
+
+
+def preparar_certificados() -> str | None:
+    """Usa certifi solo si Python no tiene un almacén de certificados configurado."""
+    if os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR"):
+        return None
+    rutas = ssl.get_default_verify_paths()
+    archivo = rutas.cafile or rutas.openssl_cafile
+    if archivo and Path(archivo).is_file() and Path(archivo).stat().st_size:
+        return None
+    directorio = rutas.capath or rutas.openssl_capath
+    if directorio and Path(directorio).is_dir() and any(Path(directorio).iterdir()):
+        return None
+    try:
+        import certifi
+    except ImportError:
+        return None
+    bundle = Path(certifi.where())
+    if not bundle.is_file() or not bundle.stat().st_size:
+        return None
+    os.environ["SSL_CERT_FILE"] = str(bundle)
+    return str(bundle)
 
 
 # ---------------------------------------------------------------------------------------------- el HTML
@@ -632,12 +672,20 @@ class _Local:
             raise FalloMotor(f"faltan las librerías del motor local ({e}); instálalas con `python translate.py --instalar`")
         self.ct2 = ctranslate2
         carpeta = modelo_local(ruta, desde, hasta)
-        if not (carpeta / "model").is_dir() or not (carpeta / "sentencepiece.model").is_file():
+        if not modelo_completo(carpeta, desde, hasta):
             raise FalloMotor(f"el modelo de {desde} a {hasta} no está descargado (falta {carpeta}); "
                              f"instálalo con `python translate.py --instalar`")
         self._comprueba_el_par(carpeta, desde, hasta)
-        self.sp = spm.SentencePieceProcessor(model_file=str(carpeta / "sentencepiece.model"))
         self.sacremoses = sacremoses
+        tokenizador = archivo_tokenizador(carpeta)
+        try:
+            self.bpe = BPE(tokenizador) if tokenizador.name == "bpe.model" else None
+            self.sp = None if self.bpe else spm.SentencePieceProcessor(model_file=str(tokenizador))
+            if self.bpe:
+                self.normalizador = sacremoses.MosesPunctNormalizer(desde)
+                self.tokenizador = sacremoses.MosesTokenizer(desde)
+        except Exception as e:
+            raise FalloMotor(f"no se pudo abrir el tokenizador de {carpeta}: {e}") from e
         self.det = self._detokenizador(hasta)
         self.carpeta = carpeta
         self.tr = None
@@ -725,15 +773,19 @@ class _Local:
         de después no se corren de sitio."""
         if not frases:
             return []
-        codigo = self.sp.encode(frases, out_type=str)
+        codigo = ([self.bpe.encode(self.tokenizador.tokenize(self.normalizador.normalize(f))) for f in frases]
+                  if self.bpe else self.sp.encode(frases, out_type=str))
         salida = self.traduce_batch(codigo)
         partes = []
         for r in salida:
             if r.hypotheses:
                 # el modelo de en→es sale sin marcas de SentencePiece, pero los de otros pares sí: «▁» es la
                 # marca de separación de palabra, y se cambia por un espacio
-                texto = self.sp.decode(r.hypotheses[0]).replace("▁", " ")
-                partes.append(self.det.detokenize(texto.split()))
+                if self.bpe:
+                    tokens = self.bpe.decode(r.hypotheses[0])
+                else:
+                    tokens = self.sp.decode(r.hypotheses[0]).replace("▁", " ").split()
+                partes.append(self.det.detokenize(tokens))
             else:
                 partes.append("")
         while len(partes) < len(frases):
@@ -742,7 +794,7 @@ class _Local:
 
     def traduce(self, texto: str) -> str:
         frases = _frases(texto) or [texto]
-        return " ".join(p for p in self.traduce_frases(frases) if p.strip())
+        return _une_completo(self.traduce_frases(frases), len(frases))
 
 
 class _LocalRemoto:
@@ -758,7 +810,7 @@ class _LocalRemoto:
         if python_venv is None or not tiene_librerias(python_venv):
             raise FalloMotor("el motor local no está preparado; instálalo con `python translate.py --instalar`")
         self.carpeta = modelo_local(ruta, desde, hasta)
-        if not (self.carpeta / "model").is_dir() or not (self.carpeta / "sentencepiece.model").is_file():
+        if not modelo_completo(self.carpeta, desde, hasta):
             raise FalloMotor(f"el modelo de {desde} a {hasta} no está descargado (falta {self.carpeta}); "
                              f"instálalo con `python translate.py --instalar`")
         self.trabajador = RAIZ / "motor_local.py"
@@ -818,7 +870,7 @@ class _LocalRemoto:
 
     def traduce(self, texto: str) -> str:
         frases = _frases(texto) or [texto]
-        return " ".join(p for p in self.traduce_frases(frases) if p.strip())
+        return _une_completo(self.traduce_frases(frases), len(frases))
 
     def cerrar(self) -> None:
         """Cierra el trabajador."""
@@ -915,6 +967,12 @@ def _libre(texto: str, idioma: str, servidor: str | None, desde: str = "en") -> 
     return salida
 
 
+def _une_completo(partes: list[str], esperadas: int | None = None) -> str:
+    if (esperadas is not None and len(partes) != esperadas) or not all(p.strip() for p in partes):
+        return ""
+    return " ".join(partes)
+
+
 class Motor:
     """Un motor de traducción, con su límite de caracteres y su forma de traducir."""
 
@@ -979,7 +1037,7 @@ class Motor:
         partes = []
         for trozo in _trocea(texto, LIMITE.get(self.nombre, 4000)):
             partes.append(self.traduce(trozo))
-        return " ".join(p for p in partes if p.strip())
+        return _une_completo(partes)
 
     def traduce_varios(self, textos: list[str]) -> list[str]:
         """Traduce varios textos de una vez. El motor local los manda todos en un solo lote: es mucho más rápido
@@ -998,7 +1056,7 @@ class Motor:
         for fs in por_texto:
             partes = traducidas[i:i + len(fs)]
             i += len(fs)
-            res.append(" ".join(p for p in partes if p.strip()))
+            res.append(_une_completo(partes, len(fs)))
         return res
 
 
@@ -1031,11 +1089,12 @@ def traduce(bloques: list[Bloque], motor: Motor) -> tuple[list[str], list[int]]:
 
     # lo que no se pudo traducir se queda en inglés y se cuenta: no se pierde texto ni se disimula
     sin_traducir = [i for i, t in enumerate(textos) if t is None]
-    a_medias = [i for i, t in enumerate(textos) if t is not None and _parece_ingles(t)]
+    a_medias = [i for i, t in enumerate(textos) if t is not None and getattr(motor, "base_desde", None) == "en"
+                and getattr(motor, "base", None) == "es" and _parece_ingles(t)]
     if a_medias:
         print(f"  aviso: {len(a_medias)} bloques volvieron a medio traducir (en parte, en inglés)", file=sys.stderr)
         print("  a medias: " + ", ".join(f"«{textos[i][:60]}»" for i in a_medias[:5]), file=sys.stderr)
-    return ([t if t is not None else b.texto for b, t in zip(bloques, textos)], sin_traducir)
+    return ([t if t is not None else b.texto for b, t in zip(bloques, textos)], sorted(set(sin_traducir + a_medias)))
 
 
 # ----------------------------------------------------------------------------------------- la salida
@@ -1105,6 +1164,9 @@ def leer_documento(contenido: str, formato: str, limpiar: bool = True) -> Docume
         def reconstruir_json(textos):
             resultado = json.loads(json.dumps(raiz))
             for ruta, texto in zip(rutas, textos):
+                if not ruta:
+                    resultado = texto
+                    continue
                 actual = resultado
                 for parte in ruta[:-1]:
                     actual = actual[parte]
@@ -1161,6 +1223,20 @@ def leer_documento(contenido: str, formato: str, limpiar: bool = True) -> Docume
         return Documento("markdown" if formato != ".txt" else "txt", bloques, reconstruir_texto)
 
     raise ValueError(f"formato no compatible: {formato}")
+
+
+def lee_texto(ruta: Path) -> str:
+    with ruta.open(encoding="utf-8", newline="") as archivo:
+        return archivo.read()
+
+
+def misma_entrada(a: Path, b: Path) -> bool:
+    if os.path.normcase(str(a.resolve())).casefold() == os.path.normcase(str(b.resolve())).casefold():
+        return True
+    try:
+        return a.samefile(b)
+    except OSError:
+        return False
 
 
 def escribe_atomico(destino: Path, contenido: str) -> None:
@@ -1238,24 +1314,103 @@ def extraer_modelo_seguro(archivo: Path, destino: Path, desde: str, hasta: str) 
                     shutil.copyfileobj(origen, salida, length=1024 * 1024)
 
         extraido = raiz_temporal / next(iter(raices))
-        metadata = extraido / "metadata.json"
-        if not (extraido / "model").is_dir() or not (extraido / "sentencepiece.model").is_file():
-            raise ValueError("el paquete no contiene los archivos de modelo esperados")
+        candidatos = []
+        metadatos_encontrados = list(extraido.rglob("metadata.json"))
+        for metadata in metadatos_encontrados:
+            carpeta_paquete = metadata.parent
+            if ((carpeta_paquete / "model").is_dir()
+                    and archivo_tokenizador(carpeta_paquete)):
+                candidatos.append((carpeta_paquete, metadata))
+        if len(candidatos) != 1:
+            vistos = [str(p.relative_to(raiz_temporal)) for p in metadatos_encontrados]
+            if len(candidatos) > 1:
+                raise ValueError("el paquete contiene más de una carpeta de modelo válida "
+                                 f"(metadata encontrados: {', '.join(vistos[:5])})")
+            faltantes = set()
+            for metadata in metadatos_encontrados:
+                carpeta_paquete = metadata.parent
+                if not (carpeta_paquete / "model").is_dir():
+                    faltantes.add("model/")
+                if not archivo_tokenizador(carpeta_paquete):
+                    faltantes.add("sentencepiece.model o bpe.model")
+            detalle = ", ".join(vistos[:5]) if vistos else "ninguno"
+            componentes = ", ".join(sorted(faltantes)) if faltantes else "metadata.json"
+            raise ValueError(f"el paquete no tiene los componentes requeridos: {componentes} "
+                             f"(metadata encontrados: {detalle})")
+        carpeta_paquete, metadata = candidatos[0]
         try:
             datos = json.loads(metadata.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as error:
             raise ValueError("el paquete no contiene metadatos válidos") from error
         if datos.get("from_code") != desde or datos.get("to_code") != hasta:
             raise ValueError("los metadatos no corresponden al par de idiomas solicitado")
-        extraido.rename(destino)
+        if not modelo_completo(carpeta_paquete, desde, hasta):
+            raise ValueError("faltan los pesos o los metadatos del modelo")
+        tokenizador = archivo_tokenizador(carpeta_paquete)
+        if tokenizador.name == "bpe.model":
+            BPE(tokenizador)
+        inventario = sorted(str(p.relative_to(carpeta_paquete)) for p in carpeta_paquete.rglob("*") if p.is_file())
+        (carpeta_paquete / ".translator-model.json").write_text(json.dumps(inventario), encoding="utf-8")
+        carpeta_paquete.rename(destino)
 
 
 # ------------------------------------------------------------------------------------------- la instalación
+
+def comprobar_motor(python: Path, destino: Path, desde: str, hasta: str) -> bool:
+    """Carga el modelo y ejecuta una inferencia real en el entorno aislado."""
+    prueba = {"en": "The sun is shining.", "es": "El sol brilla.", "fr": "Le soleil brille.",
+              "it": "Il sole splende.", "pt": "O sol brilha."}.get(desde, "123")
+    codigo = ("import sys; sys.path.insert(0, sys.argv[1]); import translate as T; "
+              "from pathlib import Path; m=T._Local(Path(sys.argv[2]), sys.argv[3], sys.argv[4]); "
+              "r=m.traduce_frases([sys.argv[5]]); "
+              "assert len(r)==1 and r[0].strip(), 'inferencia vacía'; print(r[0])")
+    try:
+        r = subprocess.run([str(python), "-c", codigo, str(RAIZ), str(destino), desde, hasta, prueba],
+                           capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"   no se pudo verificar la inferencia: {error}")
+        return False
+    if r.returncode:
+        print(f"   el modelo no pudo traducir una frase de prueba: {r.stderr.strip()[-700:]}")
+        return False
+    print(f"   inferencia de prueba: {r.stdout.strip()}")
+    return True
+
 
 def instalar(args) -> int:
     """Deja el motor local listo: las librerías (en su propio entorno) y el modelo del par de idiomas."""
     desde = args.desde.split("-")[0]
     hasta = args.idioma.split("-")[0]
+    destino = Path(args.modelo) if args.modelo else carpeta_modelo(desde, hasta)
+
+    catalogo = RAIZ / DIR_MODELO / "catalogo.json"
+    try:
+        datos_catalogo = json.loads(catalogo.read_text(encoding="utf-8"))
+        pares_sin_licencia = {
+            (p["from"], p["to"])
+            for p in datos_catalogo.get("license_unconfirmed", [])
+        }
+        modelo_catalogo = next((p for p in datos_catalogo.get("models", [])
+                                if p.get("from") == desde and p.get("to") == hasta), {})
+        motivo_no_disponible = (modelo_catalogo.get("unavailable_reason")
+                                if not modelo_catalogo.get("available", True) else None)
+        aviso_modelo = modelo_catalogo.get("risk_note")
+    except (OSError, json.JSONDecodeError, KeyError, TypeError):
+        pares_sin_licencia = set()
+        motivo_no_disponible = None
+        aviso_modelo = None
+        modelo_catalogo = {}
+    modelo_ya_presente = modelo_completo(destino, desde, hasta)
+    if motivo_no_disponible and not modelo_ya_presente:
+        print(f"   no se instala {desde} → {hasta}: el catálogo lo marca como no disponible.")
+        print(f"   motivo: {motivo_no_disponible}")
+        return 1
+    if (desde, hasta) in pares_sin_licencia and not modelo_ya_presente:
+        print(f"   no se instala {desde} → {hasta}: el catálogo de Argos no declara una licencia para ese par.")
+        print("   consulta modelo/LICENCIAS.md; el proyecto no descarga ni redistribuye este modelo.")
+        return 1
+    if aviso_modelo and not modelo_ya_presente:
+        print(f"   aviso sobre {desde} → {hasta}: {aviso_modelo}")
 
     print("1) las librerías del motor local")
     if dentro_del_venv():
@@ -1278,25 +1433,21 @@ def instalar(args) -> int:
             print("   no se pudieron instalar. Ejecuta tú: " + " ".join(cmd))
             return 1
 
-    destino = Path(args.modelo) if args.modelo else carpeta_modelo(desde, hasta)
     print(f"2) el modelo de {desde} a {hasta} en {destino}")
-    if (destino / "model").is_dir() and (destino / "sentencepiece.model").is_file():
+    if modelo_completo(destino, desde, hasta):
         print("   ya estaba")
     else:
         if destino.exists():
             print(f"   el destino existe pero no parece un modelo completo; no lo modifico: {destino}")
             return 1
         del_cache = carpeta_modelo(desde, hasta, en_cache=True)
-        if destino != del_cache and (del_cache / "model").is_dir() and (del_cache / "sentencepiece.model").is_file():
+        if destino != del_cache and modelo_completo(del_cache, desde, hasta):
             # si ya estaba en el caché, se copia: no hace falta bajarlo otra vez
             print("   copiando del caché:", del_cache)
             destino.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(del_cache, destino)
             print("   copiado")
-            indice = indice_argos()
-            print("\nlisto. Pruébalo:")
-            print(f"   python {Path(__file__).name} <pagina.html> --motor local")
-            return 0
+            return 0 if comprobar_motor(python_entorno, destino, desde, hasta) else 1
         indice = indice_argos(actualizar=True, espejo=getattr(args, "espejo", ""))
         paquete = modelo_del_indice(indice, desde, hasta)
         if paquete is None:
@@ -1310,6 +1461,11 @@ def instalar(args) -> int:
         nombre = f"translate-{desde}_{hasta}-{version}.argosmodel"
         enlaces = enlaces_del_modelo(paquete, nombre, getattr(args, "espejo", "") or ESPEJO)
         esperado = paquete.get("sha256")
+        if modelo_catalogo and not getattr(args, "espejo", ""):
+            if nombre != modelo_catalogo.get("file"):
+                print("   el índice no coincide con la versión del catálogo; se cancela la instalación")
+                return 1
+            esperado = modelo_catalogo.get("sha256") or esperado
         if esperado and not re.fullmatch(r"[0-9a-fA-F]{64}", str(esperado)):
             print("   el índice contiene un sha256 inválido; se cancela la instalación")
             return 1
@@ -1343,6 +1499,11 @@ def instalar(args) -> int:
                     print("   el fichero no es el esperado (sha256 distinto); se descarta")
                     bruto.write_bytes(b"")
                     continue
+                try:
+                    extraer_modelo_seguro(bruto, destino, desde, hasta)
+                except Exception as e:
+                    print(f"   el fichero bajado no pasó la validación del modelo: {e}")
+                    continue
                 break
             except Exception as e:
                 print(f"   falló ({e})")
@@ -1353,17 +1514,12 @@ def instalar(args) -> int:
             bruto.unlink(missing_ok=True)
             return 1
 
-        try:
-            extraer_modelo_seguro(bruto, destino, desde, hasta)
-        except Exception as e:
-            print(f"   el fichero bajado no pasó la validación del modelo: {e}")
-            bruto.unlink(missing_ok=True)
-            return 1
         bruto.unlink(missing_ok=True)
         print("   descargado")
 
-    print("\nlisto. Pruébalo:")
-    print(f"   python {Path(__file__).name} <pagina.html> --motor local")
+    if not comprobar_motor(python_entorno, destino, desde, hasta):
+        return 1
+    print("\nlisto. Modelo cargado y comprobado.")
     return 0
 
 
@@ -1394,7 +1550,7 @@ def motivos_instalables(modelo: Path | None = None, desde: str = "en", hasta: st
     """
     motivos = []
     carpeta = modelo_local(modelo, desde, hasta)
-    if not (carpeta / "model").is_dir() or not (carpeta / "sentencepiece.model").is_file():
+    if not modelo_completo(carpeta, desde, hasta):
         motivos.append(f"no está el modelo de {desde} a {hasta} (faltaría {carpeta})")
     if not _hay_librerias_aca():
         python_venv = python_del_venv()
@@ -1580,10 +1736,16 @@ def traducir_carpeta(carpeta: Path, args) -> int:
             if args.formato_salida == "txt" or fichero.suffix.lower() in (".html", ".htm"):
                 relativo = relativo.with_suffix(".txt")
             destino = destino_carpeta / relativo
+            if misma_entrada(destino, fichero):
+                destino = destino.with_name(f"{destino.stem}-traducido{destino.suffix}")
         else:
             destino = (fichero.with_suffix(".txt") if (args.formato_salida == "txt"
                                                         or fichero.suffix.lower() in (".html", ".htm"))
                        else fichero.with_name(f"{fichero.stem}-traducido{fichero.suffix}"))
+            if misma_entrada(destino, fichero):
+                destino = destino.with_name(f"{destino.stem}-traducido{destino.suffix}")
+        if any(misma_entrada(destino, entrada) for entrada in ficheros):
+            raise SystemExit(f"la salida coincide con una entrada: {destino}; elige otra carpeta")
         clave_destino = os.path.normcase(str(destino.resolve(strict=False))).casefold()
         anterior = vistos.get(clave_destino)
         if anterior is not None:
@@ -1608,7 +1770,7 @@ def traducir_carpeta(carpeta: Path, args) -> int:
             saltados.append((f, f"ya existe {destino.name}"))
             continue
         try:
-            contenido = f.read_text(encoding="utf-8", errors="strict")
+            contenido = lee_texto(f)
             documento = leer_documento(contenido, f.suffix, limpiar=not args.sin_limpiar)
             bloques = documento.bloques
         except Exception as e:
@@ -1642,17 +1804,22 @@ def traducir_carpeta(carpeta: Path, args) -> int:
         print(f"{len(saltados)} sin traducir:", file=sys.stderr)
         for f, motivo in saltados:
             print(f"  - {f.name}: {motivo}", file=sys.stderr)
-    return 0 if hechos else 1
+    return 0 if hechos and not saltados and not any(h[3] for h in hechos) else 1
 
 
 def main() -> None:
+    bundle = preparar_certificados()
+    if bundle:
+        print(f"usando el almacén de certificados de certifi: {bundle}", file=sys.stderr)
     # si el motor local vive en su propio entorno y este Python no lo ve, se sigue allí
     reejecutar_en_el_motor()
     ap = argparse.ArgumentParser(
         description="Traduce texto en HTML, TXT, Markdown, JSON y XML.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Los motores son gratis: `auto` prueba el local, MyMemory, Google y LibreTranslate, y se queda con el "
-               "primero que funciona.")
+               "primero que funciona. LibreTranslate necesita --servidor con la URL de una instancia que tú elijas o "
+               "administres; Translator Project no incluye ni opera un servidor. Usa `translate --estado` para ver "
+               "si falta configurar esa URL.")
     ap.add_argument("entrada", nargs="?", help="archivo HTML, TXT, Markdown, JSON o XML (o «-» para stdin)")
     ap.add_argument("--url", help="una página web, en vez de un fichero")
     ap.add_argument("--carpeta", help="una carpeta de formatos compatibles (el motor se carga una vez)")
@@ -1666,7 +1833,8 @@ def main() -> None:
     ap.add_argument("--desde", default="en", help="el idioma de partida (en por defecto)")
     ap.add_argument("--motor", default="auto", choices=["auto", "local", "mymemory", "google", "libre"],
                     help="quién traduce (auto por defecto)")
-    ap.add_argument("--servidor", help="la instancia de LibreTranslate, si usas ese motor")
+    ap.add_argument("--servidor", metavar="URL", help="URL de tu instancia elegida o administrada de LibreTranslate; "
+                    "Translator Project no incluye un servidor (requerida con --motor libre)")
     ap.add_argument("--permitir-motores-remotos", action="store_true",
                     help="en modo no interactivo, permite que auto envíe texto a un motor de Internet")
     ap.add_argument("--email", help="tu correo para MyMemory (gratis: sube el tope diario a 50 000 caracteres)")
@@ -1679,16 +1847,31 @@ def main() -> None:
     ap.add_argument("--forzar", action="store_true", help="escribir el .txt aunque ya exista")
     ap.add_argument("--recursivo", action="store_true", help="con --carpeta, entrar también en las subcarpetas")
     ap.add_argument("--instalar", action="store_true",
-                    help="deja el motor local listo: las dependencias fijadas y el modelo del par pedido (gratis; "
-                         "usa --desde y --idioma para elegir el par)")
+                    help="abre el asistente en terminal; con --desde/--idioma instala directamente un solo par")
+    ap.add_argument("--desinstalar", action="store_true",
+                    help="elimina una instalación administrada y su lanzador, con confirmación")
     ap.add_argument("--estado", action="store_true", help="qué motores hay disponibles ahora")
     args = ap.parse_args()
+
+    if len(sys.argv) == 1:
+        print("Translator Project: traduce archivos HTML, TXT, Markdown, JSON o XML.\n")
+        print("Uso: translate <archivo>   |   translate --carpeta <carpeta>   |   translate --url <URL>")
+        print("Ayuda completa: translate --help")
+        return
 
     # el espejo se puede poner en la línea de comandos o en el entorno
     args.espejo = (args.espejo or os.environ.get("TRADUCOR_ESPECHO_URL") or "").strip()
     if args.espejo:
         args.espejo = args.espejo.rstrip("/")
 
+    if args.desinstalar:
+        import instalador
+        raise SystemExit(instalador.desinstalar())
+
+    for atributo in ("idioma", "desde"):
+        codigo = getattr(args, atributo)
+        if codigo not in idiomas.IDIOMAS and "-" not in codigo:
+            setattr(args, atributo, next((i for i in idiomas.IDIOMAS if i.split("-")[0] == codigo), codigo))
     if args.idioma not in idiomas.IDIOMAS:
         raise SystemExit(f"no sé el idioma «{args.idioma}»; los que hay: {', '.join(list(idiomas.IDIOMAS)[:12])}… "
                          f"(la lista entera, con `python idiomas.py`)")
@@ -1696,6 +1879,13 @@ def main() -> None:
         raise SystemExit(f"no sé el idioma de partida «{args.desde}»; mira la lista con `python idiomas.py`")
 
     if args.instalar:
+        opciones_modelo = {"--desde", "--idioma", "--modelo", "--espejo"}
+        usa_asistente = (sys.stdin.isatty() and sys.stdout.isatty()
+                         and not any(argumento.split("=", 1)[0] in opciones_modelo
+                                     for argumento in sys.argv[1:]))
+        if usa_asistente:
+            import instalador
+            raise SystemExit(instalador.ejecutar())
         raise SystemExit(instalar(args))
     if args.estado:
         raise SystemExit(estado(args.idioma, args.email or clave("TRADUCOR_EMAIL"), args.servidor,
@@ -1704,7 +1894,9 @@ def main() -> None:
     if args.carpeta and (args.entrada or args.url):
         ap.error("usa --carpeta sola, o un fichero o --url, pero no las tres cosas")
     if not args.entrada and not args.url and not args.carpeta:
-        ap.error("dime un archivo compatible (o --url, o --carpeta)")
+        ap.print_help()
+        print("\nIndica un archivo compatible, --url o --carpeta.")
+        return
     if args.carpeta:
         raise SystemExit(traducir_carpeta(Path(args.carpeta), args))
 
@@ -1723,7 +1915,7 @@ def main() -> None:
         p = Path(args.entrada)
         if not p.is_file():
             raise SystemExit(f"no encuentro el fichero: {p}")
-        html = p.read_text(encoding="utf-8", errors="strict")
+        html = lee_texto(p)
         nombre = p.stem
         base = p.parent if str(p.parent) else Path.cwd()    # el .txt va junto a su HTML
         formato = p.suffix.lower()
@@ -1748,10 +1940,10 @@ def main() -> None:
     extension_salida = ".txt" if (args.formato_salida == "txt" or documento.formato == "html") else Path(
         args.entrada if args.entrada and args.entrada != "-" else f"x{formato}").suffix
     destino = Path(args.salida) if args.salida else (
-        base / (f"{nombre}.txt" if extension_salida == ".txt" else f"{nombre}-traducido{extension_salida}"))
+        base / (f"{nombre}.txt" if extension_salida == ".txt" and formato != ".txt" else f"{nombre}-traducido{extension_salida}"))
     if args.entrada and args.entrada != "-" and not args.url:
         try:
-            if destino.resolve(strict=False) == Path(args.entrada).resolve(strict=True):
+            if misma_entrada(destino, Path(args.entrada)):
                 raise SystemExit("la salida coincide con la entrada; elige otro destino para conservar el original")
         except FileNotFoundError:
             pass
@@ -1764,7 +1956,8 @@ def main() -> None:
     print(f"escrito {destino} ({args.idioma}" + (f", {len(sin)} bloques sin traducir" if sin else "") + ")",
           file=sys.stderr)
     if sin:
-        print("  se quedaron en inglés: " + ", ".join(f"«{bloques[i].texto[:60]}»" for i in sin[:5]), file=sys.stderr)
+        print("  bloques sin traducir o incompletos: " + ", ".join(f"«{bloques[i].texto[:60]}»" for i in sin[:5]), file=sys.stderr)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

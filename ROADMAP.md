@@ -22,7 +22,7 @@ Las prioridades son propuestas; no son promesas de fecha ni sustituyen la revisi
 - Escritura atómica, reanudación de lotes, progreso claro y un reporte por archivo que distinga traducido, parcial,
   omitido y fallido.
 - Controles de privacidad visibles: local, servicio remoto elegido y una vista previa de qué datos se enviarían.
-- Instalador de modelos con inventario, espacio requerido, licencias, integridad y opción de quitar modelos.
+- Gestión de modelos instalados: verificar espacio real, actualizar pares y quitar modelos con confirmación.
 
 ### 2. Más formatos de documentos
 

@@ -13,10 +13,12 @@ Lo que se comprueba:
   6. el motor local, si está instalado, traduce todo sin internet y sin dejar nada a medias en inglés
   7. el espejo de los modelos: se lee su índice, el espejo va el primero y el sha256 se comprueba
   8. TXT, Markdown, JSON y XML conservan la estructura esperada
+  9. el catálogo del asistente preselecciona los pares previstos y bloquea los modelos sin licencia declarada
 """
 from __future__ import annotations
 
 import sys
+import json
 from pathlib import Path
 
 RAIZ = Path(__file__).resolve().parent.parent
@@ -83,6 +85,640 @@ def prueba_formatos() -> None:
     doc_txt = T.leer_documento("Hello\r\n\r\nWorld", ".txt")
     comprueba(doc_txt.reconstruir(["Hola", "Mundo"]) == "Hola\r\n\r\nMundo",
               "TXT conserva líneas vacías y finales CRLF")
+
+
+def prueba_paquete_modelo() -> None:
+    print("3) estructura de paquetes Argos")
+    import json
+    import tempfile
+    import zipfile
+
+    with tempfile.TemporaryDirectory(prefix="translator-model-package-") as temporal:
+        base = Path(temporal)
+        archivo = base / "fixture.argosmodel"
+        with zipfile.ZipFile(archivo, "w") as paquete:
+            paquete.writestr("argos-release/package/metadata.json",
+                             json.dumps({"from_code": "es", "to_code": "en"}))
+            paquete.writestr("argos-release/package/model/model.bin", b"modelo")
+            paquete.writestr("argos-release/package/sentencepiece.model", b"tokenizador")
+        destino = base / "instalado" / "es_en"
+        T.extraer_modelo_seguro(archivo, destino, "es", "en")
+        comprueba((destino / "metadata.json").is_file() and (destino / "model" / "model.bin").is_file()
+                  and (destino / "sentencepiece.model").is_file(),
+                  "instala un paquete Argos aunque sus archivos tengan una carpeta adicional")
+
+        incompleto = base / "incompleto.argosmodel"
+        with zipfile.ZipFile(incompleto, "w") as paquete:
+            paquete.writestr("translate-es_en-1_9/metadata.json",
+                             json.dumps({"from_code": "es", "to_code": "en"}))
+        try:
+            T.extraer_modelo_seguro(incompleto, base / "incompleto" / "es_en", "es", "en")
+        except ValueError as error:
+            motivo = str(error)
+        else:
+            motivo = ""
+        comprueba("model/" in motivo and "sentencepiece.model" in motivo,
+                  "un paquete Argos incompleto se rechaza e identifica los componentes que faltan")
+
+
+def prueba_bpe_y_regresiones() -> None:
+    import json
+    import tempfile
+    import zipfile
+    import contextlib
+    import io
+    from unittest.mock import patch
+    import instalador as I
+    from tokenizacion import BPE
+
+    print("3b) BPE y protección de datos")
+    with tempfile.TemporaryDirectory(prefix="translator-regresiones-") as temporal:
+        base = Path(temporal)
+        archivo = base / "bpe.argosmodel"
+        with zipfile.ZipFile(archivo, "w") as paquete:
+            paquete.writestr("p/metadata.json", json.dumps({"from_code": "es", "to_code": "en"}))
+            paquete.writestr("p/model/model.bin", b"pesos")
+            paquete.writestr("p/bpe.model", "#version: 0.2\nh o\nl a</w>\nho la</w>\n")
+        destino = base / "es_en"
+        T.extraer_modelo_seguro(archivo, destino, "es", "en")
+        bpe = BPE(destino / "bpe.model")
+        comprueba(T.modelo_completo(destino, "es", "en") and bpe.encode(["hola", "sol"]) == ["hola", "s@@", "o@@", "l"]
+                  and bpe.decode(["he@@", "llo", "world"]) == ["hello", "world"],
+                  "paquete Argos BPE válido: segmentación por prioridades y decodificación")
+        (base / "v01").write_text("h o\nl a\nla </w>\nho la</w>\n", encoding="utf-8")
+        comprueba(BPE(base / "v01").encode(["hola"]) == ["hola"], "BPE v0.1 conserva el fin de palabra")
+        comprueba(json.loads(T.leer_documento('"Hello"', ".json").reconstruir(["Hola"])) == "Hola",
+                  "JSON con string raíz se reconstruye correctamente")
+        entrada = base / "origen.txt"
+        entrada.write_bytes(b"Hello\r\nWorld\r\n")
+        with patch.object(sys, "argv", ["translate", str(entrada), "--sin-traducir"]), \
+                patch.object(T, "preparar_certificados", return_value=None), patch.object(T, "reejecutar_en_el_motor"):
+            T.main()
+        comprueba((base / "origen-traducido.txt").read_bytes() == entrada.read_bytes(),
+                  "TXT por defecto usa otro archivo y conserva CRLF")
+        salida = base / "origen-traducido.txt"
+        with patch.object(sys, "argv", ["translate", "--carpeta", str(base), "--sin-traducir", "--forzar"]), \
+                patch.object(T, "preparar_certificados", return_value=None), patch.object(T, "reejecutar_en_el_motor"):
+            try:
+                T.main()
+            except SystemExit as error:
+                rechazo = "coincide con una entrada" in str(error)
+            else:
+                rechazo = False
+        comprueba(rechazo and salida.read_bytes() == entrada.read_bytes(), "un lote rechaza colisión con otra entrada incluso con --forzar")
+        app = base / "app"
+        binarios = base / "bin"
+        binarios.mkdir()
+        with patch.object(I, "_directorio_launcher", return_value=binarios):
+            I._copia_aplicacion(app)
+            I._instala_launcher("translate", app)
+            I._guarda_configuracion(app, "translate", None)
+            otra = base / "otra"
+            I._copia_aplicacion(otra)
+            try:
+                I._instala_launcher("translate", otra)
+            except FileExistsError:
+                bloqueo = True
+            else:
+                bloqueo = False
+            comprueba(bloqueo and (binarios / "translate").read_text() == I._contenido_launcher(app / "translate.py"),
+                      "otro comando administrado no puede ser reasignado a otra copia")
+            (binarios / "translate").unlink()
+            comprueba(any(r == app.resolve() for r, _ in I._instalaciones_encontradas()),
+                      "registro identifica instalación propia aunque falte lanzador")
+            fuera = base / "fuera"
+            fuera.write_text("preservar", encoding="utf-8")
+            (app / "README.md").unlink()
+            (app / "README.md").symlink_to(fuera)
+            try:
+                I._copia_aplicacion(app)
+            except ValueError:
+                bloqueo = True
+            else:
+                bloqueo = False
+            comprueba(bloqueo and fuera.read_text() == "preservar", "actualización no sigue enlaces a archivos ajenos")
+            perfil = base / "ajeno.txt"
+            perfil.write_text(I.MARCADOR_PATH + '\nexport PATH="$HOME/.local/bin:$PATH"\n' + I.FIN_PATH + '\n')
+            comprueba(not I._quita_bloque_path(perfil), "no modifica un perfil no autorizado aunque tenga un bloque coincidente")
+        (base / "cache" / "motor-venv").mkdir(parents=True)
+        comprueba(not I._cache_propio(base / "cache"), "un directorio motor-venv sin propiedad verificable nunca se borra")
+
+    class LocalParcial:
+        def traduce_frases(self, frases):
+            return ["Hola", ""]
+    motor = T.Motor("local", "es-MX")
+    motor.local = LocalParcial()
+    bloques = [T.Bloque("Hello world. Another sentence.")]
+    textos, sin = T.traduce(bloques, motor)
+    comprueba(textos == [bloques[0].texto] and sin == [0], "una frase faltante conserva el bloque original completo")
+    motor = T.Motor("local", "en", desde="es-MX")
+    motor.traduce_varios = lambda _: ["The people of the world are in the house and they have a good time."]
+    textos, sin = T.traduce([T.Bloque("La gente está en casa.")], motor)
+    comprueba(not sin and textos[0].startswith("The people"), "el detector de inglés no penaliza el idioma inglés solicitado")
+
+
+def prueba_catalogo_instalador() -> None:
+    print("4) catálogo y selección de modelos")
+    import contextlib
+    import io
+    import tempfile
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    import instalador
+
+    datos = instalador.catalogo()
+    pares = {(m["from"], m["to"]) for m in datos["models"]}
+    comprueba(len(pares) == 8, "el catálogo conserva los ocho registros del espejo")
+    disponibles = [m for m in datos["models"] if m.get("available", True)]
+    predeterminados = {(m["from"], m["to"]) for m in disponibles if m.get("default", False)}
+    es_en = next(m for m in disponibles if m["from"] == "es" and m["to"] == "en")
+    comprueba(len(disponibles) == 8 and predeterminados == {("en", "es"), ("es", "en")}
+              and bool(es_en.get("risk_note")),
+              "es→en permanece seleccionable y predeterminado, con aviso de calidad")
+    comprueba(len(datos["license_unconfirmed"]) == 10, "el catálogo separa los diez modelos sin licencia declarada")
+    comprueba(instalador.VERSIONES_MOTOR == T.VERSIONES_MOTOR,
+              "el preflight valida las mismas versiones fijadas del motor que el instalador")
+    comprueba(instalador._codigo_para_cli("es") == "es-MX"
+              and instalador._codigo_para_cli("fr") == "fr-FR"
+              and instalador._codigo_para_cli("en") == "en",
+              "el instalador convierte idiomas base en códigos regionales aceptados por la CLI")
+    salida_ui = io.StringIO()
+    with contextlib.redirect_stdout(salida_ui), patch("builtins.input", return_value=""):
+        seleccion = instalador._elige_modelos(datos)
+    pares_seleccionados = {(m["from"], m["to"]) for m in seleccion}
+    comprueba(pares_seleccionados == {("en", "es"), ("es", "en")},
+              "inglés→español y español→inglés quedan preseleccionados como pares base")
+    comprueba("ESTADO" in salida_ui.getvalue() and "Seleccionados (2 ·" in salida_ui.getvalue()
+              and "MODELO CON AVISO: español → inglés (es→en), v1.9" in salida_ui.getvalue()
+              and "LICENCIAS.md" in salida_ui.getvalue(),
+              "el selector muestra selección, tamaño, riesgo y detalle de licencias")
+
+    with tempfile.TemporaryDirectory(prefix="translator-risky-model-test-") as temporal:
+        destino = Path(temporal) / "es_en"
+        args = SimpleNamespace(desde="es-MX", idioma="en", modelo=str(destino), espejo="https://example.invalid")
+        salida = io.StringIO()
+        class DescargaFalsa:
+            headers = {}
+            def __init__(self): self.entregado = False
+            def __enter__(self): return self
+            def __exit__(self, *_): return False
+            def read(self, _cantidad):
+                if self.entregado:
+                    return b""
+                self.entregado = True
+                return b"paquete de prueba"
+
+        with patch.object(T, "dentro_del_venv", return_value=True), \
+                patch.object(T, "tiene_librerias", return_value=True), \
+                patch.object(T, "indice_argos", return_value=[]), \
+                patch.object(T, "modelo_del_indice", return_value={"package_version": "1.9", "links": []}), \
+                patch.object(T, "enlaces_del_modelo", return_value=["https://example.invalid/model.argosmodel"]), \
+                patch.object(T.urllib.request, "urlopen", return_value=DescargaFalsa()), \
+                patch.object(T, "extraer_modelo_seguro", side_effect=ValueError("fallo estructural simulado")) as extraer, \
+                contextlib.redirect_stdout(salida):
+            resultado = T.instalar(args)
+        comprueba(resultado != 0 and "aviso sobre es → en" in salida.getvalue()
+                  and "no pasó la validación del modelo" in salida.getvalue() and extraer.called,
+                  "la instalación respeta la decisión del usuario, advierte y reporta un fallo estructural real")
+
+    with tempfile.TemporaryDirectory(prefix="translator-preflight-test-") as temporal:
+        base = Path(temporal)
+        destino = base / "utilities" / "translator"
+        launcher_dir = base / "bin"
+        with patch.object(instalador, "_directorio_launcher", return_value=launcher_dir), \
+                patch.object(instalador, "_perfil_shell", return_value=base / ".profile"), \
+                patch.object(instalador, "_motor_listo", return_value=True), \
+                patch.object(instalador, "_prepara_ca", return_value=(True, "CA de prueba")), \
+                patch.object(instalador, "_sondea_https", return_value=(True, "HTTP 200")):
+            correctos, errores = instalador.revisar_requisitos(destino, "translator-preflight", [datos["models"][0]])
+        comprueba(not errores and any("Fuente HTTPS" in nota for nota in correctos) and not destino.exists(),
+                  "el preflight verifica requisitos y fuentes sin crear la instalación")
+
+        with patch.object(instalador, "_directorio_launcher", return_value=launcher_dir), \
+                patch.object(instalador, "_perfil_shell", return_value=base / ".profile"), \
+                patch.object(instalador, "_motor_listo", return_value=True), \
+                patch.object(instalador, "_prepara_ca", return_value=(True, "CA de prueba")), \
+                patch.object(instalador, "_sondea_https", return_value=(False, "DNS no disponible")):
+            _, errores = instalador.revisar_requisitos(destino, "translator-preflight", [datos["models"][0]])
+        comprueba(any("No se puede acceder por HTTPS" in error for error in errores) and not destino.exists(),
+                  "el preflight bloquea antes de copiar archivos si no hay fuentes HTTPS")
+    rechaza = T.instalar(SimpleNamespace(desde="de", idioma="en", modelo=None))
+    comprueba(rechaza == 1, "un par sin licencia declarada se bloquea antes de instalar")
+
+    compile(instalador._contenido_launcher(Path("/tmp/translator-test/translate.py")),
+            "launcher-de-prueba", "exec")
+    with tempfile.TemporaryDirectory(prefix="translator-install-test-") as temporal:
+        base = Path(temporal)
+        fuente = base / "fuente"
+        fuente.mkdir()
+        (fuente / "translate.py").write_text("print('app')", encoding="utf-8")
+        (fuente / ".env").write_text("TOKEN=privado", encoding="utf-8")
+        (fuente / "CONTINUIDAD_TECNICA.md").write_text("privado", encoding="utf-8")
+        (fuente / "notas.txt").write_text("dato privado", encoding="utf-8")
+        (fuente / ".git").mkdir()
+        (fuente / ".git" / "config").write_text("remote privado", encoding="utf-8")
+        (fuente / "modelo").mkdir()
+        (fuente / "modelo" / "indice.json").write_text("[]", encoding="utf-8")
+        (fuente / "modelo" / "catalogo.json").write_text("{}", encoding="utf-8")
+        (fuente / "modelo" / "LICENCIAS.md").write_text("licencias", encoding="utf-8")
+        (fuente / "modelo" / "en_es").mkdir()
+        (fuente / "modelo" / "en_es" / "weights.bin").write_bytes(b"model")
+        destino = base / "instalacion"
+        with patch.object(instalador, "RAIZ", fuente):
+            instalador._copia_aplicacion(destino)
+        comprueba((destino / "translate.py").is_file() and (destino / "modelo" / "catalogo.json").is_file()
+                  and (destino / "modelo" / "LICENCIAS.md").is_file(),
+                  "la copia de instalación conserva código, catálogos y licencias")
+        comprueba(not (destino / ".env").exists() and not (destino / "notas.txt").exists()
+                  and not (destino / ".git").exists() and not (destino / "CONTINUIDAD_TECNICA.md").exists()
+                  and not (destino / "modelo" / "en_es").exists(),
+                  "la instalación excluye claves, datos locales, Git y modelos previos")
+        (destino / "documento-personal.md").write_text("conservar", encoding="utf-8")
+        (destino / "modelo" / "en_es" / "model").mkdir(parents=True)
+        (destino / "modelo" / "en_es" / "sentencepiece.model").write_bytes(b"modelo instalado")
+        (fuente / "translate.py").write_text("print('app actualizada')", encoding="utf-8")
+        (fuente / "tokenizacion.py").write_text("# nuevo", encoding="utf-8")
+        with patch.object(instalador, "RAIZ", fuente), contextlib.redirect_stdout(io.StringIO()):
+            instalador._copia_aplicacion(destino)
+        marca = json.loads((destino / ".translator-install.json").read_text(encoding="utf-8"))
+        comprueba("app actualizada" in (destino / "translate.py").read_text(encoding="utf-8")
+                  and (destino / "tokenizacion.py").is_file()
+                  and (destino / "documento-personal.md").is_file()
+                  and (destino / "modelo" / "en_es" / "sentencepiece.model").is_file()
+                  and "tokenizacion.py" in marca["managed_files"],
+                  "la actualización sincroniza código y conserva documentos/modelos instalados")
+
+    with tempfile.TemporaryDirectory(prefix="translator-uninstall-test-") as temporal:
+        base = Path(temporal)
+        destino = base / "utilities" / "translator"
+        destino.mkdir(parents=True)
+        (destino / "translate.py").write_text("print('app')", encoding="utf-8")
+        (destino / "documento-personal.md").write_text("preservar", encoding="utf-8")
+        (destino / "__pycache__").mkdir()
+        (destino / "__pycache__" / "translate.cpython-311.pyc").write_bytes(b"bytecode")
+        (destino / "modelo" / "en_es" / "model").mkdir(parents=True)
+        (destino / "modelo" / "en_es" / "sentencepiece.model").write_bytes(b"model")
+        (destino / "modelo" / "en_es" / ".translator-model.json").write_text(json.dumps(["sentencepiece.model"]), encoding="utf-8")
+        (destino / "modelo" / "en_es" / "model" / "model.bin").write_bytes(b"weights")
+        (destino / "modelo" / "en_es" / ".translator-model.json").write_text(json.dumps(["sentencepiece.model", "model/model.bin"]), encoding="utf-8")
+        perfil = base / ".zprofile"
+        perfil.write_text("export PATH=/usr/bin:$PATH\n" + instalador.MARCADOR_PATH
+                          + '\nexport PATH="$HOME/.local/bin:$PATH"\n' + instalador.FIN_PATH + "\n",
+                          encoding="utf-8")
+        launcher_dir = base / ".local" / "bin"
+        launcher_dir.mkdir(parents=True)
+        launcher = launcher_dir / "translate"
+        launcher.write_text(instalador._contenido_launcher(destino / "translate.py"), encoding="utf-8")
+        (destino / ".translator-install.json").write_text(json.dumps({
+            "version": 1, "source": "translator-project", "command": "translate",
+            "path_profile": str(perfil), "managed_files": ["translate.py"]
+        }), encoding="utf-8")
+        datos_instalacion = {"version": 1, "source": "translator-project", "command": "translate",
+                             "path_profile": str(perfil), "managed_files": ["translate.py"]}
+        with patch.object(Path, "home", return_value=base), \
+                patch.object(instalador, "_terminal_interactiva", return_value=True), \
+                patch.object(instalador, "_directorio_launcher", return_value=launcher_dir), \
+                                patch.dict("os.environ", {"TRADUCOR_CACHE": str(base / "cache-vacía")}), \
+                patch("builtins.input", side_effect=["1", "s"]), contextlib.redirect_stdout(io.StringIO()):
+            codigo = instalador.desinstalar()
+        comprueba(codigo == 0 and destino.is_dir() and not (destino / "translate.py").exists()
+                  and (destino / "documento-personal.md").is_file()
+                  and not (destino / "modelo" / "en_es").exists() and not launcher.exists()
+                  and not (destino / "__pycache__").exists(),
+                  "la desinstalación quita app/modelos/bytecode y conserva datos personales")
+        comprueba(instalador.MARCADOR_PATH not in perfil.read_text(encoding="utf-8"),
+                  "la desinstalación limpia el bloque PATH administrado")
+
+    with tempfile.TemporaryDirectory(prefix="translator-uninstall-unsafe-") as temporal:
+        base = Path(temporal)
+        ajena = base / "carpeta-ajena"
+        ajena.mkdir()
+        (ajena / "datos.txt").write_text("preservar", encoding="utf-8")
+        with patch.object(Path, "home", return_value=base), \
+                patch.object(instalador, "_terminal_interactiva", return_value=True), \
+                patch.object(instalador, "_instalaciones_encontradas", return_value=[]), \
+                contextlib.redirect_stderr(io.StringIO()):
+            codigo = instalador.desinstalar()
+        comprueba(codigo == 0 and (ajena / "datos.txt").is_file(),
+                  "la desinstalación sin copias detectadas termina sin tocar carpetas ajenas")
+
+    with tempfile.TemporaryDirectory(prefix="translator-uninstall-symlink-") as temporal:
+        base = Path(temporal)
+        destino = base / "instalacion"
+        destino.mkdir()
+        fuera = base / "datos-fuera"
+        fuera.mkdir()
+        (fuera / "catalogo.json").write_text("preservar", encoding="utf-8")
+        (destino / "modelo").symlink_to(fuera, target_is_directory=True)
+        _, preservados = instalador._quita_archivos_gestionados(
+            destino, {"managed_files": ["modelo/catalogo.json"]})
+        comprueba(preservados > 0 and (fuera / "catalogo.json").is_file(),
+                  "la desinstalación no sigue enlaces simbólicos fuera de la aplicación")
+
+
+def prueba_certificados() -> None:
+    print("5) certificados HTTPS")
+    import os
+    import tempfile
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory(prefix="translator-ca-test-") as temporal:
+        bundle = Path(temporal) / "cacert.pem"
+        bundle.write_text("certificados de prueba", encoding="utf-8")
+        certifi_falso = SimpleNamespace(where=lambda: str(bundle))
+        sin_rutas = SimpleNamespace(cafile=None, openssl_cafile=None, capath=None, openssl_capath=None)
+        with patch.dict(os.environ, {"SSL_CERT_FILE": "", "SSL_CERT_DIR": ""}), \
+                patch.dict(sys.modules, {"certifi": certifi_falso}), \
+                patch.object(T.ssl, "get_default_verify_paths", return_value=sin_rutas):
+            elegido = T.preparar_certificados()
+            comprueba(elegido == str(bundle) and os.environ["SSL_CERT_FILE"] == str(bundle),
+                      "usa certifi como respaldo cuando Python carece de almacén de certificados")
+
+
+def prueba_desinstalador() -> None:
+    print("4) descubrimiento y desinstalación aislados")
+    import contextlib
+    import io
+    import tempfile
+    from unittest.mock import patch
+    import instalador
+
+    def prepara(base: Path, nombres: tuple[str, ...]) -> tuple[Path, dict[str, Path]]:
+        binarios = base / ".local" / "bin"
+        binarios.mkdir(parents=True)
+        perfil = base / ".zprofile"
+        perfil.write_text("export PATH=/usr/bin:$PATH\n" + instalador.MARCADOR_PATH
+                          + '\nexport PATH="$HOME/.local/bin:$PATH"\n' + instalador.FIN_PATH
+                          + "\nexport PATH=/otro/bin:$PATH\n", encoding="utf-8")
+        cache = base / "cache"
+        motor = cache / "motor-venv"
+        motor.mkdir(parents=True)
+        (motor / "pyvenv.cfg").write_text("test", encoding="utf-8")
+        (motor / ".translator-engine").write_text("translator-project engine v1\n", encoding="utf-8")
+        destinos = {}
+        for nombre in nombres:
+            destino = base / "instalaciones" / nombre
+            destino.mkdir(parents=True)
+            (destino / "translate.py").write_text("# programa", encoding="utf-8")
+            (destino / "archivo-ajeno.txt").write_text("preservar", encoding="utf-8")
+            (destino / "modelo" / "en_es" / "model").mkdir(parents=True)
+            (destino / "modelo" / "en_es" / "sentencepiece.model").write_text("modelo", encoding="utf-8")
+            datos = {"version": 1, "source": "translator-project", "command": nombre,
+                     "path_profile": str(perfil), "managed_files": ["translate.py"]}
+            (destino / ".translator-install.json").write_text(json.dumps(datos), encoding="utf-8")
+            (binarios / nombre).write_text(instalador._contenido_launcher(destino / "translate.py"),
+                                           encoding="utf-8")
+            destinos[nombre] = destino
+        (binarios / "translate-ajeno").write_text(
+            "#!/usr/bin/env python3\n# Translator Project launcher\nprint('ajeno')\n", encoding="utf-8")
+        (binarios / "comando-binario-ajeno").write_bytes(b"\x7fELF\x00\x01\x02")
+        return binarios, destinos
+
+    with tempfile.TemporaryDirectory(prefix="translator-discovery-") as temporal:
+        base = Path(temporal)
+        binarios, destinos = prepara(base, ("uno", "dos"))
+        ambigua = base / "instalaciones" / "ambigua"
+        ambigua.mkdir()
+        (ambigua / "translate.py").write_text("# no administrada", encoding="utf-8")
+        (ambigua / ".translator-install.json").write_text(
+            json.dumps({"source": "translator-project", "version": 1, "managed_files": ["../afuera"]}),
+            encoding="utf-8")
+        with patch.object(instalador, "_directorio_launcher", return_value=binarios):
+            halladas = instalador._instalaciones_encontradas()
+        comprueba({ruta for ruta, _ in halladas} == {ruta.resolve() for ruta in destinos.values()},
+                  "descubre una o varias copias solo con lanzador exacto, marcador e inventario seguro")
+        comprueba(instalador._valida_instalacion(ambigua) is None,
+                  "rechaza marcadores con rutas fuera de la instalación")
+        comprueba(instalador._script_desde_launcher("\x7fELF\x00\x01\x02") is None,
+                  "ignora archivos binarios ajenos durante el barrido de lanzadores")
+
+    with tempfile.TemporaryDirectory(prefix="translator-uninstall-one-") as temporal:
+        base = Path(temporal)
+        binarios, destinos = prepara(base, ("uno",))
+        with patch.object(Path, "home", return_value=base), \
+                patch.object(instalador, "_terminal_interactiva", return_value=True), \
+                patch.object(instalador, "_directorio_launcher", return_value=binarios), \
+                patch.dict("os.environ", {"TRADUCOR_CACHE": str(base / "cache")}), \
+                patch("builtins.input", side_effect=["1", "n", "s"]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            codigo = instalador.desinstalar()
+        perfil = base / ".zprofile"
+        comprueba(codigo == 0 and not (destinos["uno"] / "translate.py").exists()
+                  and (destinos["uno"] / "archivo-ajeno.txt").is_file()
+                  and (base / "cache" / "motor-venv").is_dir(),
+                  "la opción individual quita archivos propios, conserva archivos ajenos y permite conservar caché")
+        comprueba("/usr/bin" in perfil.read_text() and "/otro/bin" in perfil.read_text()
+                  and instalador.MARCADOR_PATH not in perfil.read_text(),
+                  "al quitar la última copia limpia solo el bloque PATH identificado")
+
+    with tempfile.TemporaryDirectory(prefix="translator-uninstall-all-") as temporal:
+        base = Path(temporal)
+        binarios, destinos = prepara(base, ("uno", "dos"))
+        with patch.object(Path, "home", return_value=base), \
+                patch.object(instalador, "_terminal_interactiva", return_value=True), \
+                patch.object(instalador, "_directorio_launcher", return_value=binarios), \
+                patch.dict("os.environ", {"TRADUCOR_CACHE": str(base / "cache")}), \
+                patch("builtins.input", side_effect=["a", "s", "s"]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            codigo = instalador.desinstalar()
+        comprueba(codigo == 0 and all(not (destino / "translate.py").exists() for destino in destinos.values())
+                  and not (base / "cache" / "motor-venv").exists()
+                  and (base / "cache").is_dir(),
+                  "‘todas’ confirma S/N, quita ambas copias y limita el borrado a motor-venv")
+
+    with tempfile.TemporaryDirectory(prefix="translator-uninstall-remaining-") as temporal:
+        base = Path(temporal)
+        binarios, destinos = prepara(base, ("uno", "dos"))
+        with patch.object(Path, "home", return_value=base), \
+                patch.object(instalador, "_terminal_interactiva", return_value=True), \
+                patch.object(instalador, "_directorio_launcher", return_value=binarios), \
+                patch.dict("os.environ", {"TRADUCOR_CACHE": str(base / "cache")}), \
+                patch("builtins.input", side_effect=["1", "s"]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            codigo = instalador.desinstalar()
+        restantes = sum((destino / "translate.py").is_file() for destino in destinos.values())
+        comprueba(codigo == 0 and restantes == 1
+                  and (base / "cache" / "motor-venv").is_dir(),
+                  "con otra instalación activa no ofrece ni borra el entorno compartido")
+
+    salida = io.StringIO()
+    with patch.dict("os.environ", {"TERM": "dumb"}), contextlib.redirect_stdout(salida):
+        instalador._titulo("Prueba", "sin color")
+    comprueba("\033[" not in salida.getvalue() and "TRANSLATOR PROJECT" in salida.getvalue(),
+              "la cabecera compartida conserva texto legible sin ANSI")
+
+    for seleccion, respuesta, cache_presente, descripcion in (
+            ("q", None, True, "cancelar en el selector no modifica nada"),
+            ("1", "n", True, "la confirmación N cancela toda modificación")):
+        with tempfile.TemporaryDirectory(prefix="translator-uninstall-cancel-") as temporal:
+            base = Path(temporal)
+            binarios, destinos = prepara(base, ("uno",))
+            respuestas = [seleccion] if respuesta is None else [seleccion, "s", respuesta]
+            with patch.object(Path, "home", return_value=base), \
+                patch.object(instalador, "_terminal_interactiva", return_value=True), \
+                    patch.object(instalador, "_directorio_launcher", return_value=binarios), \
+                    patch.dict("os.environ", {"TRADUCOR_CACHE": str(base / "cache")}), \
+                    patch("builtins.input", side_effect=respuestas), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                codigo = instalador.desinstalar()
+            comprueba(codigo == 0 and (destinos["uno"] / "translate.py").is_file()
+                      and (base / "cache" / "motor-venv").exists() == cache_presente,
+                      descripcion)
+
+
+def prueba_cli_inicial() -> None:
+    print("5) orientación inicial y ayuda")
+    import contextlib
+    import io
+    from unittest.mock import patch
+
+    salida = io.StringIO()
+    with patch.object(sys, "argv", ["translate"]), patch.object(T, "preparar_certificados", return_value=None), \
+            patch.object(T, "reejecutar_en_el_motor"), contextlib.redirect_stdout(salida):
+        T.main()
+    texto = salida.getvalue()
+    comprueba("Uso: translate" in texto and "translate --help" in texto
+              and "usage:" not in texto.lower() and "error:" not in texto.lower(),
+              "translate sin argumentos imprime orientación breve sin error de argparse")
+    salida = io.StringIO()
+    with patch.object(sys, "argv", ["translate", "--help"]), \
+            patch.object(T, "preparar_certificados", return_value=None), \
+            patch.object(T, "reejecutar_en_el_motor"), contextlib.redirect_stdout(salida):
+        try:
+            T.main()
+        except SystemExit as error:
+            comprueba(error.code == 0, "translate --help termina correctamente")
+    comprueba("no incluye ni opera un servidor" in salida.getvalue()
+              and "URL" in salida.getvalue() and "--estado" in salida.getvalue(),
+              "la ayuda explica la URL de una instancia LibreTranslate y cómo revisar su configuración")
+    disponible, nota = T.Motor("libre", "es-MX", servidor=None).disponible()
+    comprueba(not disponible and nota == "falta --servidor",
+              "el estado del motor LibreTranslate identifica que falta --servidor")
+
+
+def prueba_tui_curses() -> None:
+    print("6) navegación de pantalla completa")
+    import curses
+    import instalador
+    from unittest.mock import patch
+
+    class TerminalFalso:
+        def __init__(self):
+            self.teclas = iter(["\n", "\n", curses.KEY_DOWN, " ", "\x1b", "\n", "\n",
+                                "\x1b", "\n", "\n"])
+            self.texto = []
+            self.atributos = []
+            self.fondo = None
+
+        def keypad(self, _valor): pass
+        def bkgd(self, caracter, atributo): self.fondo = (caracter, atributo)
+        def erase(self): pass
+        def refresh(self): pass
+        def move(self, _fila, _columna): pass
+        def getmaxyx(self): return 24, 90
+        def addnstr(self, _fila, _columna, texto, _maximo, atributo):
+            self.texto.append(texto)
+            self.atributos.append(atributo)
+        def get_wch(self): return next(self.teclas)
+
+    datos = {"models": [
+        {"from": "en", "to": "es", "license": "CC0/MIT", "size_bytes": 80, "default": True},
+        {"from": "fr", "to": "en", "license": "CC0/MIT", "size_bytes": 60},
+        {"from": "es", "to": "en", "license": "CC-BY-4.0", "size_bytes": 280,
+         "version": "1.9", "default": True,
+         "risk_note": "La validación estructural local no confirmó este paquete. Hay reportes públicos de traducciones defectuosas. Si lo instalas, verifica los resultados antes de usarlos."},
+    ], "license_unconfirmed": []}
+    pantalla = TerminalFalso()
+    pares_color = []
+    naranja_esperado = 208 if getattr(curses, "COLORS", 0) >= 256 else curses.COLOR_YELLOW
+    with patch.object(curses, "curs_set", return_value=None), \
+            patch.object(curses, "start_color", return_value=None), \
+            patch.object(curses, "has_colors", return_value=True), \
+            patch.object(curses, "init_pair", side_effect=lambda *args: pares_color.append(args)), \
+            patch.object(curses, "color_pair", side_effect=lambda par: par << 8):
+        destino, comando, modelos = instalador._asistente_curses(pantalla, datos)
+    comprueba(comando == "translate" and [m["from"] for m in modelos] == ["en", "fr", "es"]
+              and destino.name == "translator", "la TUI mantiene la selección al navegar hacia atrás")
+    comprueba(any("⚠ MODELO CON AVISO: español → inglés (es→en), v1.9" in linea
+                  for linea in pantalla.texto)
+              and any("reportes públicos de" in linea for linea in pantalla.texto)
+              and any("traducciones defectuosas" in linea for linea in pantalla.texto),
+              "el aviso identifica el modelo y explica el riesgo en texto separado")
+    comprueba(pantalla.fondo is not None and pantalla.fondo[0] == " "
+              and any(par[0] == 4 and par[1] == naranja_esperado and par[2] == curses.COLOR_BLACK
+                      for par in pares_color)
+              and any(attr & (4 << 8) for attr in pantalla.atributos)
+              and any("Aplicación:" in linea and not (attr & (4 << 8))
+                      for linea, attr in zip(pantalla.texto, pantalla.atributos)),
+              "solo el encabezado de riesgo usa naranja; el resumen normal conserva contraste")
+    comprueba(sum(linea.startswith("⚠ MODELO CON AVISO") for linea in pantalla.texto) >= 3,
+              "Esc en Modelos y Resumen vuelve a la pantalla anterior")
+    comprueba(instalador._pasos_instalador(100) == [
+        "1/5 UBICACIÓN", "2/5 COMANDO", "3/5 MODELOS", "4/5 RESUMEN", "5/5 VALIDACIÓN"
+    ] and instalador._pasos_instalador(60) == [
+        "1/5 UBIC.", "2/5 CMD.", "3/5 MOD.", "4/5 RES.", "5/5 REV."
+    ], "la barra anuncia cinco pasos desde el inicio y se compacta en terminales estrechas")
+    comprueba(any("1/5 UBICACIÓN" in linea for linea in pantalla.texto)
+              and any("5/5 VALIDACIÓN" in linea for linea in pantalla.texto),
+              "la barra superior del asistente muestra también la validación final")
+
+    reconfiguracion = TerminalFalso()
+    reconfiguracion.teclas = iter(["\n"])
+    with patch.object(curses, "curs_set", return_value=None), \
+            patch.object(curses, "start_color", return_value=None), \
+            patch.object(curses, "has_colors", return_value=True), \
+            patch.object(curses, "init_pair", return_value=None), \
+            patch.object(curses, "color_pair", side_effect=lambda par: par << 8):
+        destino_revisado, comando_revisado, modelos_revisados = instalador._asistente_curses(
+            reconfiguracion, datos, (destino, comando, modelos))
+    comprueba(destino_revisado == destino and comando_revisado == comando
+              and [m["from"] for m in modelos_revisados] == [m["from"] for m in modelos],
+              "al volver desde el paso 5, la configuración previa se conserva para editarse")
+
+    revision = TerminalFalso()
+    revision.teclas = iter(["\x1b"])
+    with patch.object(curses, "curs_set", return_value=None), \
+            patch.object(curses, "start_color", return_value=None), \
+            patch.object(curses, "has_colors", return_value=True), \
+            patch.object(curses, "init_pair", return_value=None), \
+            patch.object(curses, "color_pair", side_effect=lambda par: par << 8):
+        accion = instalador._pantalla_preinstalacion_curses(
+            revision, destino, comando, modelos,
+            ["Plataforma y permisos correctos", "Fuente HTTPS disponible"], [])
+    comprueba(accion == "volver" and any("REVISIÓN FINAL" in linea for linea in revision.texto)
+              and any("5/5 VALIDACIÓN" in linea for linea in revision.texto)
+              and any("1/5 UBICACIÓN" in linea for linea in revision.texto)
+              and any("4/5 RESUMEN" in linea for linea in revision.texto)
+              and not any("6/6" in linea for linea in revision.texto),
+              "la revisión final se muestra como paso 5 de 5; Esc regresa a la configuración")
+
+    confirma = TerminalFalso()
+    confirma.teclas = iter(["\n"])
+    with patch.object(curses, "curs_set", return_value=None), \
+            patch.object(curses, "start_color", return_value=None), \
+            patch.object(curses, "has_colors", return_value=True), \
+            patch.object(curses, "init_pair", return_value=None), \
+            patch.object(curses, "color_pair", side_effect=lambda par: par << 8):
+        accion = instalador._pantalla_preinstalacion_curses(
+            confirma, destino, comando, modelos,
+            ["Plataforma y permisos correctos", "Fuente HTTPS disponible"], [])
+    comprueba(accion == "instalar", "Enter en la revisión final inicia la instalación sin una pantalla 6 redundante")
+
+    terminal_angosta = TerminalFalso()
+    terminal_angosta.getmaxyx = lambda: (12, 60)
+    terminal_angosta.teclas = iter([curses.KEY_DOWN, "\n"])
+    with patch.object(curses, "curs_set", return_value=None), \
+            patch.object(curses, "start_color", return_value=None), \
+            patch.object(curses, "has_colors", return_value=False), \
+            patch.object(curses, "init_pair", side_effect=AssertionError("no debe inicializar colores")), \
+            patch.object(curses, "color_pair", side_effect=AssertionError("no debe pedir pares de color")):
+        continua = instalador._pantalla_preinstalacion_curses(
+            terminal_angosta, destino, comando, modelos,
+            [f"Comprobación {indice}: correcta" for indice in range(1, 9)], [])
+    comprueba(continua == "instalar" and any("Mostrando" in linea for linea in terminal_angosta.texto)
+              and terminal_angosta.fondo is None,
+              "la TUI sin color permite revisar resúmenes largos en terminales pequeñas")
 
 
 def prueba_traducir(bloques: list[T.Bloque]) -> None:
@@ -281,6 +917,13 @@ if __name__ == "__main__":
     print("pruebas del traductor\n")
     bloques = prueba_texto()
     prueba_formatos()
+    prueba_paquete_modelo()
+    prueba_bpe_y_regresiones()
+    prueba_catalogo_instalador()
+    prueba_desinstalador()
+    prueba_cli_inicial()
+    prueba_tui_curses()
+    prueba_certificados()
     if not solo_texto:
         prueba_traducir(bloques)
         prueba_nada_se_pierde(bloques)

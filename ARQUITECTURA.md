@@ -69,6 +69,8 @@ graph LR
 | Módulo | De qué se ocupa |
 |---|---|
 | `translate.py` | todo el programa: limpieza, motores, instalación y el `main` |
+| `instalador.py` | asistente interactivo para ubicación, comando, modelos y PATH en macOS/Linux |
+| `modelo/catalogo.json` | modelos publicados, tamaños y licencias identificadas; pares excluidos por licencia sin declarar |
 | `leer_documento()` | adaptadores iniciales de HTML, TXT, Markdown, JSON y XML; reconstrucción del documento |
 | `idiomas.py` | la tabla de 57 idiomas, el guion de cada uno y la ruta del caché |
 | `claves.py` | de dónde sale cada clave (entorno, `.env`, `TRADUCOR_CLAVES`), sin enseñarla nunca |
@@ -209,7 +211,16 @@ se puede copiar a otro equipo tal cual. El programa busca el modelo en este orde
 `modelo/indice.json` es el catálogo de los 100 pares (34 KB), con el nombre exacto del fichero de cada uno. Va en la
 carpeta para poder saber qué hay disponible **sin internet**; `--instalar` lo refresca cuando hay red.
 
-Al cargar un modelo se comprueban sus `metadata.json`: cada modelo es de un par y solo del suyo. Si alguien pide
+El asistente usa además `modelo/catalogo.json`, que limita sus opciones a los ocho paquetes publicados en el espejo
+con licencia identificada. Preselecciona los dos pares base `en→es` y `es→en`; en es→en muestra una advertencia de
+calidad y deja que la persona decida. El instalador conserva la validación estructural y reporta si el paquete no se
+puede cargar. También muestra aparte los diez pares sin licencia declarada; esos diez se bloquean en la instalación
+directa. Los créditos y condiciones están en
+[`modelo/LICENCIAS.md`](modelo/LICENCIAS.md).
+
+El motor admite `sentencepiece.model` o `bpe.model` (reglas 0.1/0.2). BPE usa Sacremoses y un segmentador de la
+biblioteca estándar; no requiere una dependencia adicional. Después de instalar cada modelo se ejecuta una inferencia
+de prueba real. Al cargar un modelo se comprueban sus `metadata.json`: cada modelo es de un par y solo del suyo. Si alguien pide
 `fr→es` y lo que hay es el de `en→es`, el motor lo dice en vez de traducir con el modelo equivocado.
 
 ### 7.1 De dónde se baja un modelo
@@ -265,6 +276,39 @@ La licencia de los modelos es cosa de cada uno: los de Argos usan CC0/MIT y los 
 de la comunidad sin licencia declarada no se redistribuyen desde el espejo. Las atribuciones publicadas están en las
 [notas de la release del espejo](https://github.com/javier-rl/translator-models/releases/tag/models-2026-12).
 
+### 7.4 El asistente de primera instalación
+
+`python translate.py --instalar` abre el asistente cuando se ejecuta desde una terminal interactiva sin especificar un
+par. Permite elegir carpeta, nombre de comando y modelos. La carpeta sugerida es `~/utilities/translator`; el comando
+predeterminado es `translate`. Copia el código sin `.git`, cachés ni modelos descargados, y escribe un lanzador en
+`~/.local/bin`. Si esa ruta no está en `PATH`, pregunta antes de agregar un bloque marcado al perfil del shell. En
+tareas sin terminal, o al indicar `--desde` y `--idioma`, se conserva la instalación directa de modelos. Al repetir el
+asistente, sincroniza archivos administrados del código y conserva los modelos y archivos añadidos a la carpeta.
+
+Antes de tocar la carpeta de destino, el asistente verifica sistema operativo, versión de Python, colisiones,
+permisos, espacio en el volumen de instalación, caché y temporal, certificados TLS, disponibilidad HTTPS de cada
+modelo pendiente y acceso a PyPI si faltan dependencias. Si no puede satisfacer un requisito, termina con el motivo y
+una acción concreta; no empieza a copiar ni instalar parcialmente.
+
+El asistente no pisa carpetas ni comandos ajenos. Si la aplicación ya está instalada por el asistente, la reutiliza;
+si encuentra un nombre de comando ocupado por otro archivo, se detiene y lo conserva.
+
+`--desinstalar` descubre instalaciones solo cuando coinciden un lanzador generado exactamente por el asistente, un
+marcador válido y un inventario seguro que incluye `translate.py`. Permite elegir una instalación, todas o cancelar;
+antes de borrar, presenta el resumen y solicita confirmación S/N. Elimina archivos inventariados y modelos Argos
+completos, y conserva archivos añadidos por la persona y entradas ajenas del PATH. El bloque PATH marcado se retira
+solo cuando ya no quedan lanzadores administrados válidos. La opción de borrar `motor-venv` se pregunta por separado,
+solo al quitar la última instalación, y queda limitada a ese directorio dentro de la ruta de caché configurada.
+
+La interfaz interactiva del instalador usa pantalla completa con `curses` de la biblioteca estándar: fondo oscuro
+temporal cuando hay soporte de color, avisos extensos envueltos al ancho de la terminal y resumen ajustado al espacio
+vertical. `curses` restaura la terminal al salir. Usa flechas para
+navegar, espacio para alternar modelos y Enter para avanzar por ubicación, comando, modelos y resumen. Comparte el
+lenguaje visual de paneles con el desinstalador. Si `curses` no está disponible o la terminal no lo admite, usa el
+modo de texto con controles legibles; no añade dependencias externas. Tras los cuatro pasos del asistente, un único
+paso 5 reúne validación y confirmación; Esc regresa a la configuración. Si un modelo falla, el instalador reporta el
+estado parcial y ofrece un comando para reintentar únicamente ese par.
+
 ---
 
 ## 8. La CPU o el procesador gráfico
@@ -311,6 +355,7 @@ españolas por un margen claro. Es conservadora a propósito: es mejor callar qu
 | Consentimiento remoto | En modo interactivo se pregunta antes de usar un servicio remoto; en modo no interactivo se exige `--permitir-motores-remotos` o una selección explícita de `--motor` |
 | Todo el texto en un solo lote | El motor local es muchísimo más rápido en lote que bloque a bloque |
 | Dependencias fijadas | Las versiones directas del motor local se fijan para que una instalación nueva no cambie silenciosamente |
+| Selector acotado a licencias identificadas | Los ocho modelos con licencia clara son las opciones del asistente; diez pares sin licencia declarada se muestran y se rechazan antes de instalar |
 | Salidas de carpeta sin colisiones | Se conserva la estructura relativa de directorios y se rechazan nombres de salida duplicados antes de escribir |
 | Una frase vacía conserva su sitio | Si no, los párrafos de después se corrían de sitio y cada bloque se quedaba con la traducción del vecino |
 | Las claves, en un `.env` opcional | El paquete funciona sin ninguna clave; la única que se admite es el correo de MyMemory, que sube el tope diario y también es gratis |

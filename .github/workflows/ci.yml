@@ -17,8 +17,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04, macos-14]
         python: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+        exclude:
+          - os: macos-14
+            python: "3.9"
+          - os: macos-14
+            python: "3.10"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -32,7 +37,7 @@ jobs:
   # El motor local: se instalan las librerías y el modelo, y se traduce de verdad, sin internet.
   local:
     name: Motor local (Python ${{ matrix.python }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -45,12 +50,16 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Instalar el motor local
-        run: python translate.py --instalar
+        run: |
+          python translate.py --instalar --desde en --idioma es-MX
+          python translate.py --instalar --desde es --idioma en
       - name: Las pruebas
         run: python pruebas/probar.py
       - name: Traducir una página de verdad
         run: |
-          python translate.py pruebas/pagina.html --salida resultado.txt --forzar
+          python translate.py pruebas/pagina.html --motor local --salida resultado.txt --forzar
           test -s resultado.txt
           grep -q "Oaxaca" resultado.txt
           if grep -qi "bakers" resultado.txt; then echo "no se tradujo"; exit 1; fi
+      - name: Comprobar los dos modelos base con inferencia real
+        run: python pruebas/modelos_reales.py

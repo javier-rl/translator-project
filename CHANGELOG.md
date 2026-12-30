@@ -7,6 +7,20 @@ Todas las versiones relevantes del traductor. El formato sigue
 ## [Sin publicar]
 
 ### Añadido
+- Asistente de instalación interactivo: permite elegir carpeta, comando de terminal y modelos del espejo; propone
+  `~/utilities/translator`, `translate`, y preselecciona inglés↔español. Puede agregar `~/.local/bin` al PATH mediante
+  un bloque marcado en el perfil del shell.
+- `--desinstalar`: elimina una instalación marcada, sus modelos y su lanzador con confirmación; limpia el bloque del
+  PATH solo cuando no queden otros lanzadores del proyecto y conserva el caché compartido de Python.
+- Respaldo TLS con `certifi` para instalaciones de Python sin un almacén de certificados configurado; la validación
+  de certificados permanece activa.
+- Preflight del instalador antes de modificar el sistema: versión y plataforma, destinos y colisiones, permisos,
+  espacio de instalación/caché/temporal, certificados y acceso HTTPS a fuentes de modelos y PyPI cuando se necesita.
+- Reejecución del asistente actualiza los archivos gestionados de la aplicación y conserva modelos y archivos añadidos.
+- El par base español → inglés vuelve a estar seleccionable y preseleccionado con una advertencia sobre la versión
+  1.9; la decisión de intentarlo queda en manos de la persona y el instalador mantiene su validación estructural.
+- Catálogo público de modelos con versión, tamaño, huella y licencia. Los diez pares sin licencia declarada se muestran
+  separados y se bloquean en la instalación directa. Se incluye el documento de atribuciones de modelos.
 - Adaptadores iniciales para TXT, Markdown, JSON y XML, además del flujo HTML existente. JSON mantiene claves y tipos;
   XML traduce nodos de texto sin alterar atributos; se puede exportar cualquier formato compatible a TXT.
 - Escritura atómica y nombres `-traducido` para mantener intactos los archivos originales. XML con DTD o entidades se
@@ -34,6 +48,12 @@ Todas las versiones relevantes del traductor. El formato sigue
 - `TRADUCOR_MPS_MINIMO`: el punto a partir del cual compensa el procesador gráfico.
 
 ### Corregido
+- Compatibilidad con tokenizadores Argos BPE (incluido español→inglés 1.9), sin nuevas dependencias; se comprueba la inferencia de cada modelo instalado.
+- Las salidas parciales se detectan: si falta una frase se conserva el bloque inicial completo y se devuelve un código no cero.
+- Las salidas TXT y los lotes nunca sobrescriben una entrada; se conserva CRLF y se admite JSON con string raíz.
+- El instalador limita la copia a archivos públicos inventariados; rechaza enlaces, colisiones y comandos de otras instalaciones.
+- El desinstalador conserva modelos y entornos antiguos cuya propiedad no puede verificar; los nuevos contienen inventarios y marcador.
+- Cinco pasos desde el inicio, comprobaciones, instalación, desinstalación y avisos con tema oscuro temporal y alternativa sin color.
 - El extractor descarta `<nav>`, `<header>`, `<footer>` y `<aside>`, como se indicaba en la documentación.
 - La instalación de modelos limita el tamaño del archivo, rechaza rutas inseguras y enlaces simbólicos, valida la
   estructura y los metadatos en una carpeta temporal y no sobrescribe destinos existentes.
