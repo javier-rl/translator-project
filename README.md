@@ -105,6 +105,8 @@ Las instalaciones anteriores sin inventario de modelos o marcador de entorno con
 se informa de ello. No se retiran archivos no inventariados, aunque estén dentro de la aplicación.
 
 BPE se implementa con la biblioteca estándar y utiliza Sacremoses para normalizar/tokenizar; no agrega paquetes de terceros.
+Los modelos BPE usan CPU en precisión completa para evitar los bucles detectados con cuantización int8. Si una inferencia
+se repite de forma anómala o se trunca, se conserva el bloque original y se informa del fallo.
 Las versiones de `ctranslate2`, `sentencepiece` y `sacremoses` quedan fijadas para que las instalaciones nuevas usen
 el mismo conjunto de dependencias directas. Los modelos no se incluyen en el repositorio de código: el asistente los
 descarga del espejo. Para una instalación directa de un solo par se usan `--instalar --desde` y `--idioma`.

@@ -48,7 +48,7 @@ Todas las versiones relevantes del traductor. El formato sigue
 - `TRADUCOR_MPS_MINIMO`: el punto a partir del cual compensa el procesador gráfico.
 
 ### Corregido
-- Compatibilidad con tokenizadores Argos BPE (incluido español→inglés 1.9), sin nuevas dependencias; se comprueba la inferencia de cada modelo instalado.
+- Compatibilidad con tokenizadores Argos BPE (incluido español→inglés 1.9), sin nuevas dependencias; se comprueba la inferencia de cada modelo instalado. Los modelos BPE usan CPU float32 y se rechazan bucles de decodificación.
 - Las salidas parciales se detectan: si falta una frase se conserva el bloque inicial completo y se devuelve un código no cero.
 - Las salidas TXT y los lotes nunca sobrescriben una entrada; se conserva CRLF y se admite JSON con string raíz.
 - El instalador limita la copia a archivos públicos inventariados; rechaza enlaces, colisiones y comandos de otras instalaciones.

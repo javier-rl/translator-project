@@ -660,6 +660,22 @@ def _mps_disponible() -> bool:
     return sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64")
 
 
+def salida_degenerada(tokens: list[str], longitud_entrada: int, bpe: bool = False) -> bool:
+    """No acepta bucles de decodificación ni secuencias BPE claramente truncadas."""
+    if not tokens:
+        return True
+    if bpe and (tokens[-1].endswith("@@") or len(tokens) >= max(32, min(1024, 5 * longitud_entrada + 24))):
+        return True
+    # Una misma secuencia de hasta cuatro tokens repetida seis veces consecutivas es anómala
+    # para una frase corta; no se intenta inventar una traducción alternativa.
+    if len(tokens) > max(16, longitud_entrada * 2):
+        for n in range(1, 5):
+            for i in range(len(tokens) - n * 6 + 1):
+                if tokens[i:i + n] * 6 == tokens[i:i + n * 6]:
+                    return True
+    return False
+
+
 class _Local:
     """El motor local: CTranslate2 con el modelo de Argos (offline, sin cupos y sin cuentas)."""
 
@@ -716,18 +732,21 @@ class _Local:
     @property
     def dispositivo_preferido(self) -> str:
         """El dispositivo que se usaría en un trabajo grande."""
-        if os.environ.get("TRADUCOR_SIN_MPS") or not _mps_disponible():
+        if self.bpe or os.environ.get("TRADUCOR_SIN_MPS") or not _mps_disponible():
             return "cpu"
         return "mps"
 
-    @staticmethod
-    def _candidatas(n_frases: int) -> list[tuple[str, str]]:
+    def _candidatas(self, n_frases: int) -> list[tuple[str, str]]:
         """Los dispositivos a probar, del que mejor conviene al más seguro.
 
         En Apple Silicon el MPS va mucho más rápido en los trabajos grandes, pero es experimental y tarda unos
         segundos más en arrancar: en un trabajo corto, la CPU gana. El primero que funcione se queda; si el MPS
         falla en mitad del trabajo, se cae al CPU.
         """
+        if self.bpe:
+            # Los paquetes Opus antiguos presentan bucles de decodificación con int8 en algunas CPU.
+            # Se prioriza la inferencia de precisión completa; no se sustituyen los modelos.
+            return [("cpu", "float32")]
         if os.environ.get("TRADUCOR_SIN_MPS") or not _mps_disponible():
             return [("cpu", "int8")]
         if n_frases < _umbral_mps():
@@ -751,19 +770,22 @@ class _Local:
         """Traduce un lote de frases ya codificadas. Si el MPS falla, se sigue con el CPU."""
         if self.tr is None:
             self._abrir(self._candidatas(len(codigo)))
-        elif self.dispositivo == "cpu" and len(codigo) >= _umbral_mps():
+        elif not self.bpe and self.dispositivo == "cpu" and len(codigo) >= _umbral_mps():
             # ha llegado un trabajo grande y el MPS va más rápido: se cambia. El modelo se carga una sola vez, así
             # que esto no se nota (y en una carpeta con ficheros pequeños y uno grande, el pequeño va rápido y el
             # grande se pone en el MPS).
             self._abrir(self._candidatas(len(codigo)))
+        opciones = {"beam_size": 4, "max_batch_size": 64}
+        if self.bpe:
+            opciones["max_decoding_length"] = max(32, min(1024, 5 * max(map(len, codigo)) + 24))
         try:
-            return self.tr.translate_batch(codigo, beam_size=4, max_batch_size=64)
+            return self.tr.translate_batch(codigo, **opciones)
         except Exception as e:
             if self.dispositivo != "cpu":
                 print(f"  aviso: el {self.dispositivo.upper()} falló ({e}); se sigue con el CPU", file=sys.stderr)
                 self._abrir([("cpu", "int8")])
                 try:
-                    return self.tr.translate_batch(codigo, beam_size=4, max_batch_size=64)
+                    return self.tr.translate_batch(codigo, **opciones)
                 except Exception as e2:
                     raise FalloMotor(f"el motor local falló: {e2}")
             raise FalloMotor(f"el motor local falló: {e}")
@@ -777,8 +799,8 @@ class _Local:
                   if self.bpe else self.sp.encode(frases, out_type=str))
         salida = self.traduce_batch(codigo)
         partes = []
-        for r in salida:
-            if r.hypotheses:
+        for entrada, r in zip(codigo, salida):
+            if r.hypotheses and not salida_degenerada(r.hypotheses[0], len(entrada), bool(self.bpe)):
                 # el modelo de en→es sale sin marcas de SentencePiece, pero los de otros pares sí: «▁» es la
                 # marca de separación de palabra, y se cambia por un espacio
                 if self.bpe:
@@ -1360,12 +1382,16 @@ def comprobar_motor(python: Path, destino: Path, desde: str, hasta: str) -> bool
     """Carga el modelo y ejecuta una inferencia real en el entorno aislado."""
     prueba = {"en": "The sun is shining.", "es": "El sol brilla.", "fr": "Le soleil brille.",
               "it": "Il sole splende.", "pt": "O sol brilha."}.get(desde, "123")
+    palabra = {"en": "sun", "es": "sol", "fr": "soleil", "it": "sole", "pt": "sol"}.get(hasta, "")
+    if prueba == "123":
+        palabra = ""
     codigo = ("import sys; sys.path.insert(0, sys.argv[1]); import translate as T; "
               "from pathlib import Path; m=T._Local(Path(sys.argv[2]), sys.argv[3], sys.argv[4]); "
               "r=m.traduce_frases([sys.argv[5]]); "
-              "assert len(r)==1 and r[0].strip(), 'inferencia vacía'; print(r[0])")
+              "assert len(r)==1 and r[0].strip(), 'inferencia vacía o defectuosa'; "
+              "assert not sys.argv[6] or (sys.argv[6] in r[0].casefold()), 'la inferencia no contiene el concepto de prueba'; print(r[0])")
     try:
-        r = subprocess.run([str(python), "-c", codigo, str(RAIZ), str(destino), desde, hasta, prueba],
+        r = subprocess.run([str(python), "-c", codigo, str(RAIZ), str(destino), desde, hasta, prueba, palabra],
                            capture_output=True, text=True, timeout=180)
     except (OSError, subprocess.TimeoutExpired) as error:
         print(f"   no se pudo verificar la inferencia: {error}")

@@ -203,6 +203,9 @@ def prueba_bpe_y_regresiones() -> None:
         (base / "cache" / "motor-venv").mkdir(parents=True)
         comprueba(not I._cache_propio(base / "cache"), "un directorio motor-venv sin propiedad verificable nunca se borra")
 
+    comprueba(T.salida_degenerada(["main@@", "st@@", "re@@"] * 15, 5, True)
+              and not T.salida_degenerada(["The", "sun", "shines", "."], 5, True),
+              "una salida BPE repetitiva se rechaza y una normal se conserva")
     class LocalParcial:
         def traduce_frases(self, frases):
             return ["Hola", ""]

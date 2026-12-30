@@ -15,6 +15,9 @@ def prueba(desde, hasta, frases, palabras):
         assert traduccion.strip() and traduccion.casefold() != origen.casefold(), (origen, traduccion)
         assert any(p in traduccion.casefold() for p in opciones), (origen, traduccion, opciones)
     assert len(set(salida)) == len(salida), "el modelo repitió la misma salida"
+    if (desde, hasta) == ("es", "en"):
+        for _ in range(3):
+            assert motor.traduce_frases(frases) == salida, "la inferencia BPE no fue estable"
 
 
 if __name__ == "__main__":
