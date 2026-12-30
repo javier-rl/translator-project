@@ -6,7 +6,7 @@ propia licencia. Este fichero dice cuál es la de cada uno.
 
 Si vas a redistribuir los modelos, tienes que cumplir lo que corresponda:
 
-- **CC0 / MIT**: no hay ninguna obligación. Se pueden usar como quieras, para lo que sea.
+- **CC0 / MIT**: consulta las condiciones de la licencia elegida y conserva las atribuciones y avisos correspondientes.
 - **CC-BY 4.0**: hay que **dar crédito**. Nombra al autor, el título, la fuente y la licencia,
   y dice qué has cambiado. Sirve una línea en el README o en la NOTICE del programa.
 

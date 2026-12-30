@@ -777,6 +777,29 @@ def _pantalla_preinstalacion_curses(stdscr, destino: Path, comando: str, modelos
             return "cancelar"
 
 
+def _revision_con_comprobaciones(stdscr, destino, comando, modelos):
+    """Mantiene la pantalla oscura mientras se ejecutan las comprobaciones de red y sistema."""
+    import curses
+    try:
+        curses.start_color()
+        if curses.has_colors():
+            curses.init_pair(3, curses.COLOR_WHITE, curses.COLOR_BLACK)
+            stdscr.bkgd(" ", curses.color_pair(3))
+        curses.curs_set(0)
+        stdscr.erase()
+        alto, ancho = stdscr.getmaxyx()
+        for fila, texto in enumerate(("TRANSLATOR PROJECT / REVISIÓN FINAL", "5/5 VALIDACIÓN",
+                                      "Comprobando permisos, espacio y fuentes HTTPS…",
+                                      "Todavía no se ha modificado ningún archivo."), 1):
+            if fila < alto - 1:
+                stdscr.addnstr(fila, 2, texto, max(0, ancho - 3), curses.A_BOLD if fila == 1 else 0)
+        stdscr.refresh()
+    except curses.error:
+        pass
+    correctos, errores = revisar_requisitos(destino, comando, modelos)
+    return _pantalla_preinstalacion_curses(stdscr, destino, comando, modelos, correctos, errores), errores
+
+
 def _valida_instalacion(destino: Path) -> dict | None:
     try:
         if destino.is_symlink() or not destino.is_dir():
@@ -1283,10 +1306,8 @@ def ejecutar() -> int:
         if usar_curses:
             import curses
             while True:
-                correctos, errores = revisar_requisitos(destino, comando, modelos)
                 try:
-                    accion = curses.wrapper(_pantalla_preinstalacion_curses,
-                                            destino, comando, modelos, correctos, errores)
+                    accion, errores = curses.wrapper(_revision_con_comprobaciones, destino, comando, modelos)
                 except curses.error as error:
                     print(f"La terminal no pudo mostrar la revisión completa ({error}); usaré el modo de texto.")
                     usar_curses = False
@@ -1335,8 +1356,8 @@ def ejecutar() -> int:
 
         with _sesion_visual("INSTALACIÓN · PASO 5/5"):
             return _instala_configuracion(destino, comando, modelos)
-    except KeyboardInterrupt:
-        print("\nInstalación cancelada.")
+    except (KeyboardInterrupt, EOFError):
+        print("\nInstalación interrumpida; si ya había empezado, vuelve a ejecutar el asistente para completarla.")
         return 130
     except (OSError, ValueError, RuntimeError) as error:
         print(f"No se pudo completar la instalación: {error}", file=sys.stderr)

@@ -496,3 +496,6 @@ MIT. Ver [LICENSE](LICENSE).
 Los modelos de traducción se descargan aparte y conservan sus licencias y atribuciones individuales. Consulta las
 [notas de la release del espejo](https://github.com/javier-rl/translator-models/releases/tag/models-2026-12) antes de
 redistribuirlos. El código del proyecto está bajo MIT.
+
+La CI de publicación ejecuta las pruebas de texto en Python 3.9–3.13 (Ubuntu 24.04) y verifica ambos pares base
+con inferencias reales en Python 3.11–3.13. El job macOS se puede iniciar manualmente desde Actions.
